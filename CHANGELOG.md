@@ -5,15 +5,40 @@ All notable changes to **OpenRouter Pipe** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.14.0] - 2026-12-29
 
 ### Added
 
+- Generate and edit images with models that list only the `/images` endpoint, including SVG output. Images attached to the latest message are sent as references.
+- Send attached images to video models as first/last frames or references. Audio and video inputs work as public `https://` links in the message, or as attachments on the few models that accept them.
+- Transcribe audio attached to the message with speech-to-text models (up to 25 MB).
 - Provide a reusable issue maintainer for other public Sena Labs repositories, with repository-specific checks and short-lived workflow authentication.
 
 ### Changed
 
 - Start automated maintainer triage when anyone opens an issue. Reporters can submit issues without a label.
+- `ENABLE_CACHE_CONTROL` now also covers plain-text messages for Claude models. Open WebUI sends most prompts as strings, so the breakpoint was previously skipped.
+- Group TTS sentences and paragraphs into requests of up to about 1500 characters. Each sentence was previously a separate request, even in short texts.
+- Allow 64 concurrent network reads instead of 16, so more chats can wait on slow models at once.
+- Limit the issue maintainer to five new issues per repository in any 24 hours.
+
+### Fixed
+
+- Load on Open WebUI 0.14: `pipes()` is now `async def`. The loader rejected the pipe with `400: Methods must be defined with async def: pipes`.
+- Fetch the model list and sync icons off the event loop, on dedicated workers. Concurrent requests share one refresh.
+- Stop caching a model list built with old valves when an admin saves new ones during the refresh.
+- Keep a video job or completed speech chunks recoverable for five minutes after the latest progress, not after submission. A storage failure on a long job no longer causes a second paid generation.
+- Send tool results to the model as JSON, and drop the HTTP response headers returned by external tool servers.
+- Return a clear error when a non-streaming tool reply is malformed or exceeds the image limits, and redact credentials in its upstream errors.
+- Emit citation events for `url_citation` annotations when the tool-iteration cap is reached.
+- Accept any error shape while validating the API key.
+- Reuse the ZDR model list when the same API key is re-encrypted.
+- Link generated images to the uploaded Open WebUI file. The file was stored, but the reply still embedded the full base64 image.
+- Retry speech as PCM when the provider rejects mp3. Google Gemini TTS models previously failed with HTTP 400.
+- Retry speech without `voice` when the model has no voice catalog, such as Qwen Audio TTS Next.
+- Explain HTTP 402 on media requests when OpenRouter reserves more than the balance allows.
+- Clean speech text in linear time when it contains long runs of blank lines.
+- Report the server's error in `smoke_owui.py` instead of failing with an `AttributeError`.
 
 ## [1.13.0] - 2026-11-15
 
@@ -555,7 +580,7 @@ Identifier-rename release based on a misread of the OWUI portal slugifier. See 1
      Documented but never tagged: 0.1.0, 1.0.0, 1.1.1, 1.2.0, 1.4.0–1.8.1. Those
      headings intentionally have no link definition, so they render as plain text
      rather than pointing at a tag that would 404. -->
-[Unreleased]: https://github.com/sena-labs/Open-WebUI-Pipe-OpenRouter/compare/v1.13.0...HEAD
+[1.14.0]: https://github.com/sena-labs/Open-WebUI-Pipe-OpenRouter/compare/v1.13.0...v1.14.0
 [1.13.0]: https://github.com/sena-labs/Open-WebUI-Pipe-OpenRouter/compare/v1.12.2...v1.13.0
 [1.12.2]: https://github.com/sena-labs/Open-WebUI-Pipe-OpenRouter/compare/v1.12.1...v1.12.2
 [1.12.1]: https://github.com/sena-labs/Open-WebUI-Pipe-OpenRouter/compare/v1.12.0...v1.12.1

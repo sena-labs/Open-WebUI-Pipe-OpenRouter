@@ -168,7 +168,8 @@ python -m pip install --require-hashes -r requirements-ci.txt
 
 The repository maintainer automatically triages every newly opened issue, including reports from
 first-time contributors. Opening the issue is enough. When a code or documentation change is
-justified, the maintainer opens a draft pull request for human review.
+justified, the maintainer opens a draft pull request for human review. It handles at most five new
+issues in any 24 hours; the owner reviews the others by hand.
 
 When reporting a bug, open a [GitHub issue](https://github.com/sena-labs/Open-WebUI-Pipe-OpenRouter/issues)
 using the **Bug report** template and include:

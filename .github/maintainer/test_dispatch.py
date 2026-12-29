@@ -16,7 +16,9 @@ class DispatchTests(unittest.TestCase):
         self.event_path = Path(temp.name) / "event.json"
         self.base = "a" * 40
         self.issue = {"id": 70, "number": 42, "state": "open", "labels": [],
-                      "author_association": "NONE", "title": "Missing output", "body": "Steps"}
+                      "author_association": "NONE", "title": "Missing output", "body": "Steps",
+                      "created_at": "2026-12-29T12:00:00Z"}
+        self.recent = [self.issue]
         self.session = {"id": "session", "metadata": {"base": self.base, "issue_id": "70"}}
         self.pulls = []
         env = patch.dict(os.environ, {"GITHUB_REPOSITORY": relay.REPO, "GITHUB_SHA": self.base,
@@ -45,6 +47,9 @@ class DispatchTests(unittest.TestCase):
             return self.pulls
         if path == "pulls/100":
             return self.pulls[0]
+        if path.startswith("issues?"):
+            page = int(path.rsplit("page=", 1)[1])
+            return self.recent[(page - 1) * 100:page * 100]
         if path == "actions/runs/18/jobs?per_page=100":
             return {"jobs": []}
         self.fail(f"Unexpected GitHub request: {path}")
@@ -65,6 +70,26 @@ class DispatchTests(unittest.TestCase):
                 self.create.reset_mock()
                 self.send.reset_mock()
                 self.artifact.reset_mock()
+
+    def earlier(self, count, created_at="2026-12-29T11:00:00Z", **extra):
+        return [{"number": 41 - n, "created_at": created_at, **extra} for n in range(count)]
+
+    def test_daily_limit_stops_new_sessions_but_not_existing_ones(self):
+        self.recent += self.earlier(relay.DAILY_ISSUES)
+        self.dispatch("opened", sender={"login": "outside-user"}, issue=self.issue)
+        self.create.assert_not_called()
+        self.send.assert_not_called()
+        self.api.return_value = {"data": [self.session]}
+        self.dispatch("opened", sender={"login": "outside-user"}, issue=self.issue)
+        self.send.assert_called_once()
+
+    def test_daily_limit_ignores_pull_requests_older_and_later_issues(self):
+        later = [{"number": 43 + n, "created_at": "2026-12-29T12:30:00Z"} for n in range(120)]
+        self.recent = (later + [self.issue] + self.earlier(relay.DAILY_ISSUES - 1)
+                       + self.earlier(20, pull_request={})
+                       + self.earlier(20, created_at="2026-12-28T12:00:00Z"))
+        self.dispatch("opened", sender={"login": "outside-user"}, issue=self.issue)
+        self.create.assert_called_once()
 
     def test_other_issue_events_do_not_start_triage(self):
         for action in ("labeled", "edited", "reopened"):
