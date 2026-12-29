@@ -21,7 +21,10 @@ def require(condition, message):
 
 SELFTEST = """
 # Disposable smoke shim: all inference transport is forbidden.
-Pipe.pipes = lambda self: [{"id": "audit", "name": "Local compatibility audit"}]
+async def _smoke_pipes(self):
+    return [{"id": "audit", "name": "Local compatibility audit"}]
+
+Pipe.pipes = _smoke_pipes
 
 async def _smoke_pipe(self, body, __request__=None, __user__=None, __metadata__=None):
     from open_webui.models.models import Models, ModelForm, ModelMeta, ModelParams
@@ -96,7 +99,7 @@ def api(base_url, path, body=None, token=None):
             return json.load(response)
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"{request.method} {path}: HTTP {error.code}: {detail}") from None
+        raise RuntimeError(f"{request.get_method()} {path}: HTTP {error.code}: {detail}") from None
 
 
 def main():

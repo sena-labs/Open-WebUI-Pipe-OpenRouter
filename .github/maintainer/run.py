@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -16,6 +17,7 @@ REPO = os.environ["GITHUB_REPOSITORY"] if os.getenv("PUBLIC_MAINTAINER") == "1" 
 PREFIX = "maintainer/issue-"
 OUTPUT = "/workspace/outputs/"
 MAX_TURNS = 3  # Initial task plus two CI repairs.
+DAILY_ISSUES = 5  # Anyone can open issues and each one starts a paid session.
 DOCS = r"README\.md|CHANGELOG\.md|docs/[\w./-]+\.md"
 SOURCE = r"[\w./-]+"
 NODE = r"(?:src|test)/" + SOURCE + r"\.(?:ts|js|mjs|cjs|py|json)"
@@ -109,6 +111,27 @@ def api(path, payload=None, *, key=None, binary=False):
 
 def git(*args, data=None):
     return command("git", *args, data=data)
+
+def over_daily_limit(issue):
+    """Whether DAILY_ISSUES earlier issues were opened in the 24 hours before this one.
+
+    Counting issues instead of sessions gives the same answer on reruns and in concurrent jobs.
+    """
+    start = datetime.fromisoformat(issue["created_at"].replace("Z", "+00:00")) - timedelta(days=1)
+    earlier = 0
+    for page in range(1, 6):
+        items = github("issues?" + urlencode({"state": "all", "sort": "created", "direction": "desc",
+                                             "per_page": 100, "page": page}))
+        for item in items:
+            if datetime.fromisoformat(item["created_at"].replace("Z", "+00:00")) <= start:
+                return False
+            # The issues endpoint also lists pull requests.
+            earlier += "pull_request" not in item and item["number"] < issue["number"]
+            if earlier >= DAILY_ISSUES:
+                return True
+        if len(items) < 100:
+            return False
+    return True  # Hundreds of items in a day: stop spending until the owner looks.
 
 def make_session(base, issue_id):
     if not re.fullmatch(r"[0-9a-f]{40}", base):
@@ -280,6 +303,9 @@ def main():
         raise RuntimeError("Multiple existing sessions; owner review needed")
     if (run or head) and not sessions:
         raise RuntimeError("Cannot associate the branch with an existing session")
+    if not sessions and over_daily_limit(issue):
+        print(f"Skipped: {DAILY_ISSUES} issues were already opened in the previous 24 hours.")
+        return
     session = sessions[0] if sessions else make_session(os.environ["GITHUB_SHA"], iid)
     sid, base = session["id"], session["metadata"]["base"]
     if not re.fullmatch(r"[0-9a-f]{40}", base):

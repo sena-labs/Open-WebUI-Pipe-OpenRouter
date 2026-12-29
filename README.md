@@ -7,10 +7,10 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Browse the **full OpenRouter catalog** directly inside Open WebUI. Compatible chat, TTS,
-audio, image and video models support provider routing, reasoning tokens, streaming,
-fallbacks and native media rendering. Embedding, reranking and transcription models are
-listed for discovery but cannot be invoked as chat models. Decision models and
-batch-priced catalog entries are also discovery-only in this chat integration.
+audio, image, video and transcription models support provider routing, reasoning tokens,
+streaming, fallbacks and native media rendering. Embedding, reranking and decision models
+are listed for discovery but cannot be invoked as chat models. Batch-priced catalog
+entries are also discovery-only in this chat integration.
 
 ## Table of Contents
 
@@ -52,7 +52,7 @@ Supported image, speech, audio and video outputs render **natively inside the Op
 
 ### 🖼️ Image generation
 
-Image-output models (`gemini-image`, `flux`, …) return images that are uploaded to Open WebUI storage and embedded inline.
+Image-output models (`gemini-image`, `flux`, …) return images that are uploaded to Open WebUI storage and embedded inline. Models served only by `/images` (Recraft, FLUX, …) work too, including SVG output and editing of attached images.
 
 ![Image generation rendered inline in Open WebUI](docs/img/feature-image-generation.png)
 
@@ -64,15 +64,16 @@ TTS / speech models (for example `hexgrad/kokoro-82m` and `deepgram/aura-2`) rou
 
 ### 🎬 Video generation
 
-Catalog models advertising video output route through `/videos` with polling, then re-host the result and embed it as a native `<video>` player.
+Catalog models advertising video output route through `/videos` with polling, then re-host the result and embed it as a native `<video>` player. Attach images to animate them; see [media inputs](#video-inputs) for audio and video.
 
 ![Video generation rendered as a native video player in Open WebUI](docs/img/feature-video-generation.png)
 
 ## Features
 
 - **Manifold pipe** — exposes the full OpenRouter catalog (chat, TTS, audio, image, video, embeddings) as native Open WebUI models in the model selector. Configurable via `OUTPUT_MODALITIES` and `MODEL_CATEGORY`.
-- **Image generation** — chat-capable image-output models return `data:` URLs that are uploaded to OWUI storage and embedded inline as `![Generated image](/api/v1/files/.../content)`.
-- **Video generation** — available video-output models route to asynchronous `/videos`, with configurable polling and timeout. Same-request retries briefly recover a known job rather than resubmit it.
+- **Image generation** — chat-capable image-output models return `data:` URLs that are uploaded to OWUI storage and embedded inline as `![Generated image](/api/v1/files/.../content)`. Models that list only `/images` use that endpoint, with the images attached to the latest message as references.
+- **Transcription** — speech-to-text models transcribe the audio attached to the message through `/audio/transcriptions` (up to 25 MB; only files owned by the requesting user are read).
+- **Video generation** — available video-output models route to asynchronous `/videos`, with configurable polling and timeout. Same-request retries briefly recover a known job rather than resubmit it. Attached images become first/last frames or references; audio and video are sent as references.
 - **Audio generation** — `google/lyria-3-*-preview` (music) and `openai/gpt-audio*` (speech, auto pcm16 → WAV wrap for streaming) inject the required `modalities=["text","audio"]` + `audio={format,voice}` payload automatically, capture the base64 chunks, decode, upload, and embed as inline `<audio controls>`.
 - **SSRF-guarded media downloads** — polling URLs and signed download URLs are restricted to `openrouter.ai`; downloads are byte-capped (100 MiB video / 50 MiB audio) and MIME-whitelisted post-fetch.
 - **Web search plugin** — attach OpenRouter's `web` plugin to any model with domain allow/deny lists, custom search prompt, and result-count limits.
@@ -111,8 +112,7 @@ Catalog models advertising video output route through `/videos` with polling, th
 CI tests Python 3.10–3.14, plus real function creation/update, valve schemas,
 DB metadata preservation, the actual tool wrapper and media file persistence on
 Open WebUI `v0.11.4-slim` and `main-slim`. Releases below 0.11.4 are unsupported.
-Chat-only image generation is supported; models requiring a dedicated `/images`
-endpoint may return an upstream endpoint error.
+Image models use `/chat/completions` when they list it, otherwise `/images`.
 
 ## Installation
 
@@ -161,6 +161,8 @@ fallbacks; the configuration table marks exceptions with `—`.
 | Add a fallback model | `FALLBACK_MODELS = anthropic/claude-haiku-4.5` (verify catalog availability) |
 | Generate an image (flux) | select `black-forest-labs/flux.2-klein-4b`, send any prompt — output renders inline |
 | Generate a video (cheap) | select `x-ai/grok-imagine-video` (~$0.05 / second, 480p) — output renders inline after polling |
+| Animate a picture | select `x-ai/grok-imagine-video`, attach an image and describe the motion |
+| Transcribe audio | select `openai/whisper-large-v3-turbo` and attach an audio file |
 | Generate music (Lyria) | select `google/lyria-3-clip-preview` (~$0.04 / 30 s clip) — output renders inline as `<audio>` |
 | Generate speech (gpt-audio) | select `openai/gpt-audio-mini`, optionally set `AUDIO_OUTPUT_VOICE = nova` |
 | Surface remaining API-key spending limit | `SHOW_REMAINING_CREDIT = true`; unlimited keys omit this footer |
@@ -251,11 +253,12 @@ documented behaviour — most installs never need to change them.
 | `AUDIO_OUTPUT_VOICE` | `OPENROUTER_AUDIO_OUTPUT_VOICE` | `alloy` | Voice for chat-audio and dedicated TTS models. TTS validates against the model's advertised voices and falls back to its first supported voice. Music models ignore this field |
 | `AUDIO_OUTPUT_SPEED` | `OPENROUTER_AUDIO_OUTPUT_SPEED` | unset | TTS speed multiplier; a request-body `speed` wins. Supported range depends on provider |
 | `TTS_SOURCE` | `OPENROUTER_TTS_SOURCE` | `auto` | Speak the last assistant reply, otherwise latest user message. `user` and `assistant` force either source |
-| `AUDIO_TTS_SPLIT` | `OPENROUTER_AUDIO_TTS_SPLIT` | `punctuation` | Split TTS by sentences, `paragraphs`, or `none`; oversized chunks still hard-wrap below the provider input cap |
+| `AUDIO_TTS_SPLIT` | `OPENROUTER_AUDIO_TTS_SPLIT` | `punctuation` | Where TTS text above ~1500 characters is split: between sentences, `paragraphs`, or `none` (hard-wrap at the ~3900-character provider cap only) |
 
 Use `[voice=NAME]` in a message to override the voice for that turn. TTS strips
 markdown, emoji, code, LaTeX and reasoning panels before synthesis. Dedicated
-`/audio/speech` requests use mp3; raw PCM responses are wrapped in WAV.
+`/audio/speech` requests use mp3. If a provider rejects mp3 (Gemini TTS), the pipe retries with PCM.
+Raw PCM responses are wrapped in WAV.
 
 Seed Audio 1.0 is prompt-driven: it preserves the latest user prompt, omits the
 OpenAI `alloy` default, validates speed 0.5–2.0, and rejects prompts over 3000
@@ -346,13 +349,15 @@ The pipe implements the **Manifold** pattern: one pipe entry point that surfaces
 
 | Layer | Files | Responsibility |
 | --- | --- | --- |
-| Entry points | `Pipe.pipes()`, `Pipe.pipe()` | Model listing (with atomic frozenset swap for the audio / video routing sets) and per-request routing |
+| Entry points | `Pipe.pipes()`, `Pipe.pipe()` | Both `async def`, as Open WebUI 0.14 requires. Model listing (blocking work in `_list_models()`, off the event loop, with atomic frozenset swap for the audio / video routing sets) and per-request routing |
 | Payload | `_prepare_payload()` | Sanitize OWUI internals, inject provider routing, reasoning, response format, fallbacks, web search, cache control |
 | Transport | `_retryable_request()` + `requests.Session` w/ `HTTPAdapter(pool_maxsize=64)` | Retry wrapper with exponential backoff + Retry-After awareness; one shared connection pool sized for concurrent users |
 | Streaming chat | `_stream_response()` + async `_wrap_stream` | SSE parser, `<think>` management, image/audio capture, final media materialization, mid-stream error sanitisation |
 | Non-streaming chat | `_non_stream_fetch()` + `_non_stream_with_events()` | Off-loop JSON request, image materialization, citation + credit events |
 | Tool loop | `_run_tools_stream()` / `_run_tools_nonstream()` + `_stream_one_round()` | Execute tools, feed results back, cap iterations; both paths now also capture image/audio output via `_stream_media_embeds` |
 | Video generation | `_run_video_generation()` | Submit to `/api/v1/videos`, poll, download with byte cap, embed via block-HTML `<video>` |
+| Image endpoint | `_run_image_generation()` | Single `/api/v1/images` request for models without a chat endpoint, with reference images and provider privacy rules |
+| Transcription | `_run_transcription()` | Send the attached audio to `/api/v1/audio/transcriptions` and return the text |
 | Speech generation | `_run_speech_generation()` | Scoped file cache, cleaning/splitting and off-loop `/audio/speech` synthesis |
 | Audio generation | `_materialize_audio_output()` + `_wrap_pcm16_as_wav()` | Decode base64 audio chunks, wrap PCM in RIFF/WAVE for OpenAI, embed via block-HTML `<audio>` |
 | OWUI file upload | `_owui_upload_bytes()` | Single shared helper backing every image / video / audio re-host through OWUI |
@@ -543,8 +548,8 @@ a "Responded by: model-id" attribution when a fallback handled the request.
 A: The pipe inspects each model's `architecture.output_modalities` (from OpenRouter's `/models`
 catalog) and routes accordingly:
 
-- **Image-output models** (`flux`, `gemini-image-preview`, ...) — served via the standard
-  `/chat/completions` endpoint. The returned base64 `data:` URLs in `choices[0].message.images`
+- **Image-output models** (`flux`, `gemini-image-preview`, ...) — served via `/chat/completions`,
+  or via `/images` when the catalog lists no chat endpoint for the model. The returned base64 `data:` URLs in `choices[0].message.images`
   are uploaded through Open WebUI's file-upload helper and the message content is rewritten to
   `![Generated image](/api/v1/files/<id>/content)` so the OWUI chat renders them inline.
 - **Video-output models** (only currently advertised entries)
@@ -574,11 +579,29 @@ OpenRouter history rather than another automatic submit.
 
 To hide non-chat models from the selector entirely, set `OUTPUT_MODALITIES = text`.
 
+<a id="video-inputs"></a>
+
+**Q: How do I give images, audio or video to a video model?**
+
+A: Attach images to the message. One image becomes the first frame and two become the
+first and last frame when the model supports it; otherwise they are references.
+
+Most models accept audio and video only as public links, so write an `https://` link to
+the file (`.mp4`, `.mov`, `.webm`, `.mp3`, `.wav`, ...) in the message. The provider
+downloads it, so a file stored in a private Open WebUI cannot be linked. OpenRouter
+accepts attached files directly only for video on Gemini Omni and for audio on HeyGen
+Video 1 and Avatar 6. To attach them, enable the model's **Video Input** or
+**Audio Input** capability in Open WebUI 0.14 or later.
+
+OpenRouter reserves an estimated cost before a video job starts. A job can therefore be
+refused with HTTP 402 even when the balance covers the final price.
+
 **Q: Can I use pure TTS, embedding, reranking or transcription models in chat?**
 
 A: Dedicated TTS models route through `/audio/speech` and return a native audio
-player. Embedding, reranking and transcription models are discovery-only entries:
-the pipe returns an actionable message naming their dedicated endpoint instead
+player. Transcription models return the text of the audio attached to the message;
+some accept only certain formats, such as WAV. Embedding, reranking and decision
+models are discovery-only entries: the pipe returns an actionable message naming their dedicated endpoint instead
 of sending them to `/chat/completions`. Use `OUTPUT_MODALITIES` to filter the picker.
 
 ## License

@@ -44,7 +44,7 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
     def catalog(self, entries):
         self.pipe._validate_api_key = Mock(return_value=None)
         self.pipe._session.get = Mock(return_value=MediaResponse({"data": entries}))
-        return self.pipe.pipes()
+        return self.pipe._list_models()
 
     def test_provider_merge_preserves_request_policy_and_options(self):
         self.pipe.valves.PROVIDER_SORT = "price"
@@ -228,7 +228,7 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
     def test_public_models_do_not_prove_credential_validity(self):
         response = MediaResponse({"error": {"message": "Unauthorized"}}, status=401)
         self.pipe._session.get = Mock(return_value=response)
-        models = self.pipe.pipes()
+        models = self.pipe._list_models()
         self.assertEqual(models[0]["id"], "error")
         self.assertIn("Invalid API key", models[0]["name"])
         self.assertTrue(self.pipe._session.get.call_args.args[0].endswith("/key"))
@@ -343,7 +343,7 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         )
         self.pipe._non_stream_with_events = AsyncMock()
         for model, endpoint in (
-            ("a/decision", "/api/alpha/decisions"),
+            ("a/decision", "/api/v1/decisions"),
             ("a/chat:batch", "/api/v1/batches"),
         ):
             result = await self.pipe.pipe({**self.body, "model": model})
@@ -432,11 +432,11 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         ]
         sent = []
 
-        async def request(stream, headers, payload, valves):
+        def request(headers, payload, stream, valves):
             sent.append(copy.deepcopy(payload))
             return replies.pop(0)
 
-        self.pipe._call_request_async = request
+        self.pipe._retryable_request = request
         self.pipe.valves.SHOW_COST_INFO = True
         self.pipe.valves.SHOW_GENERATION_ID = True
         output = await self.pipe._run_tools_nonstream(
@@ -724,7 +724,7 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
                 "messages": [
                     {
                         "role": "user",
-                        "content": "First complete paragraph for the clip.\nSecond complete paragraph for the clip.",
+                        "content": "First paragraph. " * 60 + "\n" + "Second paragraph. " * 60,
                     }
                 ]
             },

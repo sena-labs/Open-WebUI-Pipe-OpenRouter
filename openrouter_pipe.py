@@ -3,12 +3,12 @@ title: OpenRouter Pipe — Full Catalog (Chat · TTS · Image · Video)
 author: Sena Labs
 author_url: https://github.com/sena-labs
 funding_url: https://ko-fi.com/senalabs
-version: 1.13.0
+version: 1.14.0
 license: MIT
 icon_url: data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMDAgMTAwIj48ZGVmcz48bGluZWFyR3JhZGllbnQgaWQ9ImJnIiB4MT0iMCUiIHkxPSIwJSIgeDI9IjEwMCUiIHkyPSIxMDAlIj48c3RvcCBvZmZzZXQ9IjAlIiBzdG9wLWNvbG9yPSIjNmQyOGQ5Ii8+PHN0b3Agb2Zmc2V0PSIxMDAlIiBzdG9wLWNvbG9yPSIjYTc4YmZhIi8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9IjEwMCIgaGVpZ2h0PSIxMDAiIHJ4PSIyMCIgZmlsbD0idXJsKCNiZykiLz48cGF0aCBkPSJNMjAgNTAgQzIwIDMwLCA0MCAzMCwgNTAgMzAgTDUwIDIyIEw2OCA0MCBMNTAgNTggTDUwIDUwIEM0MCA1MCwgMzUgNDUsIDMwIDUwIEMyNSA1NSwgMjAgNzAsIDIwIDUwIFoiIGZpbGw9IndoaXRlIiBvcGFjaXR5PSIwLjk1Ii8+PGNpcmNsZSBjeD0iNzgiIGN5PSIzMCIgcj0iNyIgZmlsbD0id2hpdGUiIG9wYWNpdHk9IjAuOCIvPjxjaXJjbGUgY3g9IjgyIiBjeT0iNTAiIHI9IjciIGZpbGw9IndoaXRlIiBvcGFjaXR5PSIwLjk1Ii8+PGNpcmNsZSBjeD0iNzgiIGN5PSI3MCIgcj0iNyIgZmlsbD0id2hpdGUiIG9wYWNpdHk9IjAuOCIvPjxsaW5lIHgxPSI2OCIgeTE9IjQwIiB4Mj0iNzYiIHkyPSIzMiIgc3Ryb2tlPSJ3aGl0ZSIgc3Ryb2tlLXdpZHRoPSIyIiBvcGFjaXR5PSIwLjUiLz48bGluZSB4MT0iNjgiIHkxPSI0MCIgeDI9Ijc2IiB5Mj0iNTAiIHN0cm9rZT0id2hpdGUiIHN0cm9rZS13aWR0aD0iMiIgb3BhY2l0eT0iMC41Ii8+PGxpbmUgeDE9IjY4IiB5MT0iNDAiIHgyPSI3NiIgeTI9IjY4IiBzdHJva2U9IndoaXRlIiBzdHJva2Utd2lkdGg9IjIiIG9wYWNpdHk9IjAuNSIvPjwvc3ZnPg==
 required_open_webui_version: 0.11.4
 requirements: requests>=2.32.4, pydantic>=2.0
-description: Full OpenRouter catalog in Open WebUI with streaming chat, reasoning, provider routing, fallbacks, citations, ZDR, prompt caching, cost/credit footers and native tool calling. Compatible image, audio and video outputs are re-hosted as OWUI files and rendered inline. Dedicated TTS uses /audio/speech with text cleaning, splitting, provider-aware voices, speed and source selection. TTS cache is isolated by user, chat, endpoint and API key, expires after five minutes and regenerates deleted files. Speech and video HTTP transport runs off the event loop; media redirects are rejected and downloads are byte-capped. Per-user Valves support personal API keys with optional Fernet encryption at rest. Embedding, reranking and transcription models are discovery-only catalog entries, not chat endpoints.
+description: Full OpenRouter catalog in Open WebUI with streaming chat, reasoning, provider routing, fallbacks, citations, ZDR, prompt caching, cost/credit footers and native tool calling. Compatible image, audio and video outputs are re-hosted as OWUI files and rendered inline. Dedicated TTS uses /audio/speech with text cleaning, splitting, provider-aware voices, speed and source selection. TTS cache is isolated by user, chat, endpoint and API key, expires after five minutes and regenerates deleted files. Speech and video HTTP transport runs off the event loop; media redirects are rejected and downloads are byte-capped. Per-user Valves support personal API keys with optional Fernet encryption at rest. Image-only models use /images, video models accept image, audio and video inputs, and transcription models read the attached audio. Embedding, reranking and decision models are discovery-only catalog entries, not chat endpoints.
 """
 
 import asyncio
@@ -61,6 +61,8 @@ _API_PATH_MODELS = "/models"
 _API_PATH_CHAT = "/chat/completions"
 _API_PATH_VIDEOS = "/videos"
 _API_PATH_AUDIO_SPEECH = "/audio/speech"
+_API_PATH_TRANSCRIPTIONS = "/audio/transcriptions"
+_API_PATH_IMAGES = "/images"
 _API_PATH_ZDR_ENDPOINTS = "/endpoints/zdr"
 _API_PATH_CREDITS = "/credits"
 _API_PATH_KEY = "/key"
@@ -82,9 +84,21 @@ _AUDIO_MAX_BYTES = 50 * 1024 * 1024
 _IMAGE_MAX_BYTES = 20 * 1024 * 1024
 _IMAGE_MAX_COUNT = 16
 _TTS_INPUT_MAX_CHARS = 100_000
+# OpenRouter rejects larger inline uploads on /audio/transcriptions.
+_TRANSCRIPTION_MAX_BYTES = 25 * 1024 * 1024
+# One image or transcript can take minutes in a single response, and a request
+# abandoned early is still billed.
+_MEDIA_MIN_TIMEOUT = 300
+_VIDEO_META_TTL = 3600
 # Keep long network reads out of OWUI's shared worker pool. Submission is gated
 # asynchronously, so the executor's work queue cannot grow without a bound.
-_IO_EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="openrouter-io")
+# A chat stream holds a worker while it waits for the next token, so this is also
+# the number of chats that can wait on slow models at once.
+_IO_WORKERS = 64
+_IO_EXECUTOR = ThreadPoolExecutor(max_workers=_IO_WORKERS, thread_name_prefix="openrouter-io")
+# Model discovery has its own workers: slow chat streams can hold every
+# _IO_EXECUTOR slot, and OWUI's model list must not wait for them.
+_CATALOG_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="openrouter-catalog")
 
 # MIME whitelists used post-download. The pipe always knows what modality
 # it just generated, so it doesn't need to trust the upstream Content-Type
@@ -125,6 +139,62 @@ _AUDIO_FORMAT_TO_MIME = {
     "m4a": "audio/mp4",
 }
 
+# Attached media MIME type → /audio/transcriptions `format`.
+_TRANSCRIPTION_FORMATS = {
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/wav": "wav",
+    "audio/wave": "wav",
+    "audio/x-wav": "wav",
+    "audio/vnd.wave": "wav",
+    "audio/flac": "flac",
+    "audio/x-flac": "flac",
+    "audio/ogg": "ogg",
+    "audio/opus": "ogg",
+    "audio/webm": "webm",
+    "video/webm": "webm",
+    "audio/aac": "aac",
+    "audio/mp4": "m4a",
+    "audio/m4a": "m4a",
+    "audio/x-m4a": "m4a",
+    "video/mp4": "mp4",
+}
+
+# Links to audio/video files that a video prompt may carry as references.
+_VIDEO_LINK_EXTENSIONS = ("mp4", "mov", "webm")
+_MEDIA_LINK_RE = re.compile(
+    r"https://[^\s<>\"'()\[\]]{1,2000}?\.(mp4|mov|webm|mp3|wav|m4a|aac|flac|ogg)"
+    r"(?![\w/-]|\.\w)(?:\?[^\s<>\"'()\[\]]{0,2000}[^\s<>\"'()\[\].,;!?])?",
+    re.IGNORECASE,
+)
+
+# Request fields of /images that a caller may set through the chat body.
+_IMAGE_BODY_KEYS = (
+    "aspect_ratio",
+    "background",
+    "frame_count",
+    "frame_duration_ms",
+    "n",
+    "output_compression",
+    "output_format",
+    "quality",
+    "resolution",
+    "seed",
+    "size",
+)
+_IMAGE_PROVIDER_KEYS = frozenset(
+    {
+        "allow_fallbacks",
+        "data_collection",
+        "ignore",
+        "only",
+        "options",
+        "order",
+        "sort",
+        "zdr",
+    }
+)
+
 # ── TTS text cleaning + splitting ─────────────────────────────────────────────
 # A TTS/speech model reads its `input` verbatim, so raw markdown/emoji/code is
 # spoken aloud ("**bold**" → "asterisk asterisk bold ..."). This mirrors Open
@@ -133,6 +203,9 @@ _AUDIO_FORMAT_TO_MIME = {
 # stripping (a documented gap in OWUI's own path). All patterns are compiled
 # once at import time — cleaning runs on every TTS request.
 _TTS_MAX_CHARS = 3900  # OpenAI-style /audio/speech input cap (~4096) with margin
+# Sentences/paragraphs are grouped up to this size: fewer paid requests than one
+# per sentence, with less timeout risk than requests at the full input cap.
+_TTS_GROUP_CHARS = 1500
 _SPEECH_CACHE_TTL = 300.0
 
 # Strip <details>…</details> first (reasoning / tool_call / code_interpreter
@@ -163,9 +236,11 @@ _TTS_INLINE_CODE_RE = re.compile(r"`([^`]+)`")  # `code` → code (keep text)
 _TTS_LINK_RE = re.compile(r"!?\[([^\[\]]*)\](?:\([^()]+\)|\[[^\[\]]*\])")
 _TTS_REF_DEF_RE = re.compile(r"^\[[^\[\]\n]+\]:[ \t]*.*$", re.MULTILINE)
 _TTS_HEADER_RE = re.compile(r"^#{1,6}\s+", re.MULTILINE)  # ATX header markers
-_TTS_BULLET_RE = re.compile(r"^\s*[-*+]\s+", re.MULTILINE)  # bullet markers
-_TTS_NUMLIST_RE = re.compile(r"^\s*\d+\.\s+", re.MULTILINE)  # numbered-list markers
-_TTS_QUOTE_RE = re.compile(r"^\s*>[> ]*", re.MULTILINE)  # blockquote markers
+# Line markers use [ \t]*, not \s*: \s* also spans newlines, so a long run of
+# blank lines would be rescanned from every line (quadratic, on the event loop).
+_TTS_BULLET_RE = re.compile(r"^[ \t]*[-*+]\s+", re.MULTILINE)  # bullet markers
+_TTS_NUMLIST_RE = re.compile(r"^[ \t]*\d+\.\s+", re.MULTILINE)  # numbered-list markers
+_TTS_QUOTE_RE = re.compile(r"^[ \t]*>[> ]*", re.MULTILINE)  # blockquote markers
 _TTS_FOOTNOTE_RE = re.compile(r"\[\^[^\]]*\]")  # footnote refs
 # LaTeX / math — read character-by-character by TTS otherwise. OWUI does NOT
 # strip these; we do. Block forms first so the inline pass can't nibble them.
@@ -232,6 +307,27 @@ def _safe_detail(value) -> str:
     """Bound upstream diagnostics and redact common credential representations."""
     text = str(value)[:500]
     return re.sub(r"(?i)bearer\s+[^\s'\"<>]+|sk-or-[^\s'\"<>]+", "[redacted]", text)
+
+
+def _media_credit_error(data) -> str:
+    """Explain a 402 on a media request, which can happen with a positive balance."""
+    err = data.get("error") if isinstance(data, dict) else None
+    details = err.get("metadata") if isinstance(err, dict) else None
+    reason = details.get("reason") if isinstance(details, dict) else None
+    if reason == "in_flight_budget_exhausted":
+        return (
+            "OpenRouter Error: Other running requests are using your OpenRouter budget (HTTP 402)."
+            " Wait for them to finish and try again."
+        )
+    if reason == "weight_exceeds_budget":
+        return (
+            "OpenRouter Error: OpenRouter reserves more than your balance allows for this request"
+            " (HTTP 402). Top up your account, or ask for a shorter or lower-resolution result."
+        )
+    return (
+        "OpenRouter Error: Insufficient credits (HTTP 402). "
+        "Top up your OpenRouter account or pick a cheaper model."
+    )
 
 
 def _strip_delimited(text: str, opening: str, closing: str, keep_inner: bool = False) -> str:
@@ -1282,10 +1378,10 @@ class Pipe:
         AUDIO_TTS_SPLIT: str = Field(
             default=os.getenv("OPENROUTER_AUDIO_TTS_SPLIT", "punctuation"),
             description=(
-                "How TTS text is split before synthesis (only matters past the "
-                "~3900-char provider cap; chunks are concatenated back into one "
-                "audio clip): 'punctuation' (sentence-ish, default), 'paragraphs', "
-                "or 'none' (whitespace hard-wrap only)."
+                "Where TTS text longer than ~1500 characters is split before "
+                "synthesis (chunks are concatenated back into one audio clip): "
+                "'punctuation' (between sentences, default), 'paragraphs', or "
+                "'none' (whitespace hard-wrap at the ~3900-char provider cap only)."
             ),
             json_schema_extra={
                 "input": {
@@ -1487,7 +1583,9 @@ class Pipe:
         self._video_pending: dict = {}
         self._bootstrap_task: Optional[asyncio.Task] = None
         self._bootstrap_retry_at = 0.0
-        self._io_slots = asyncio.Semaphore(16)
+        self._catalog_refresh: Optional[asyncio.Future] = None
+        self._catalog_refresh_key: str = ""
+        self._io_slots = asyncio.Semaphore(_IO_WORKERS)
         # Cleaned model IDs whose architecture.output_modalities includes
         # "video". Populated during pipes(). These attribute names hold
         # frozenset instances that are SWAPPED atomically (a fresh
@@ -1511,6 +1609,14 @@ class Pipe:
         # per model instead of blindly sending an OpenAI voice everywhere.
         # Reassigned wholesale (atomic under the GIL) on each pipes() refresh.
         self._speech_voices: dict = {}
+        # Models whose provider answered 400 to response_format="mp3".
+        self._tts_pcm_models: set = set()
+        # Models whose provider answered 400 to any `voice` value.
+        self._tts_voiceless_models: set = set()
+        # {model_id: /videos/models entry}: declares accepted frame images and
+        # required inputs, which the main catalog does not carry.
+        self._video_meta: dict = {}
+        self._video_meta_ts = 0.0
         # TTS cache is scoped to user, chat, endpoint and resolved API key.
         # Values hold (file_id, URL, monotonic timestamp); deleted files and
         # entries older than five minutes are regenerated instead of reused.
@@ -1599,6 +1705,16 @@ class Pipe:
         """Return the full URL for the text-to-speech (TTS) endpoint."""
         return f"{self._base}{_API_PATH_AUDIO_SPEECH}"
 
+    @property
+    def images_url(self) -> str:
+        """Return the full URL for the image generation endpoint."""
+        return f"{self._base}{_API_PATH_IMAGES}"
+
+    @property
+    def transcriptions_url(self) -> str:
+        """Return the full URL for the speech-to-text endpoint."""
+        return f"{self._base}{_API_PATH_TRANSCRIPTIONS}"
+
     # Opaque random identities; LRU eviction never flushes unrelated entries.
     _fp_tokens: dict = OrderedDict()
     _fp_lock = threading.Lock()
@@ -1645,11 +1761,32 @@ class Pipe:
             return False
         return True
 
-    def pipes(self) -> List[dict]:
-        """Fetch and return the list of available OpenRouter models."""
+    async def pipes(self) -> List[dict]:
+        """Return the available OpenRouter models without blocking the event loop.
+
+        Open WebUI 0.14 rejects entry points that are not ``async def``. It
+        converts plain ones itself, except those the plugin calls through
+        ``self``. The HTTP and DB work therefore stays in ``_list_models``.
+        Concurrent callers with the same valves share one refresh.
+        """
+        key = self._build_cache_key()
+        refresh = self._catalog_refresh
+        if refresh is None or refresh.done() or self._catalog_refresh_key != key:
+            refresh = asyncio.get_running_loop().run_in_executor(
+                _CATALOG_EXECUTOR, self._list_models
+            )
+            self._catalog_refresh = refresh
+            self._catalog_refresh_key = key
+        return await asyncio.shield(refresh)
+
+    def _list_models(self) -> List[dict]:
+        """Fetch, filter and cache the model list. Blocking: run off the event loop."""
         auth_error = self._validate_api_key(self.valves)
         if auth_error:
             return [{"id": "error", "name": auth_error}]
+        # Taken before the fetch: if an admin saves new valves meanwhile, the
+        # result must not be cached as if it had been built with them.
+        cache_key = self._build_cache_key()
 
         # Return cached models if still valid
         if self._models_cache_valid() and self._models_cache is not None:
@@ -1978,7 +2115,7 @@ class Pipe:
         # Store in cache
         self._models_cache = models
         self._models_cache_ts = time.monotonic()
-        self._models_cache_key = self._build_cache_key()
+        self._models_cache_key = cache_key
         # Reset synced-set on every model cache refresh so _sync_model_icons
         # re-checks all models. OWUI upserts models with the default data: icon
         # after every pipes() call; clearing here ensures any overwritten icon
@@ -2024,8 +2161,12 @@ class Pipe:
                 allow_redirects=False,
             )
             if response.status_code in (401, 403):
-                detail = (response.json().get("error") or {}).get("message", "")
-                error = f"Invalid API key (HTTP {response.status_code}). {detail}"
+                envelope = response.json()
+                err = envelope.get("error") if isinstance(envelope, dict) else None
+                detail = err.get("message") if isinstance(err, dict) else err
+                error = (
+                    f"Invalid API key (HTTP {response.status_code}). {_safe_detail(detail or '')}"
+                )
             elif response.status_code != 200:
                 return f"HTTP {response.status_code} validating API key. Try again."
         except requests.exceptions.Timeout:
@@ -2180,7 +2321,7 @@ class Pipe:
 
             async def populate():
                 try:
-                    models = await self._io(self.pipes)
+                    models = await self.pipes()
                     self._lazy_populated = bool(
                         self._catalog or (models and models[0].get("id") != "error")
                     )
@@ -2224,6 +2365,7 @@ class Pipe:
         __tools__: Optional[dict] = None,
         __request__=None,
         __metadata__: Optional[dict] = None,
+        __files__: Optional[list] = None,
     ) -> Union[str, Generator[str, None, None], AsyncGenerator[str, None]]:
         """Route a chat completion request to OpenRouter (stream or non-stream).
 
@@ -2263,9 +2405,8 @@ class Pipe:
         # ran for this Pipe instance (happens on direct API calls and the
         # first request after a container restart). Skip when there's no
         # API key — pipes() would just return the error pseudo-model.
-        # Run off-loop because pipes() does sync HTTP + DB work; otherwise
-        # we'd block the entire event loop for up to REQUEST_TIMEOUT s on
-        # the very first chat request after a restart.
+        # pipes() runs its sync HTTP + DB work off-loop, so the very first
+        # chat request after a restart doesn't block the event loop.
         await self._ensure_catalog()
         if self._catalog_id(model_id) not in self._catalog:
             await self._io(self._lookup_model, model_id)
@@ -2394,7 +2535,44 @@ class Pipe:
                     )
             return result
 
-        # Non-chat models (embeddings / rerank / transcription) have no
+        # Image models that advertise only /images 404 or lose their reference
+        # images at /chat/completions. Models listing both keep the chat flow.
+        if self._uses_images_endpoint(model_meta):
+            try:
+                return await self._run_image_generation(
+                    body,
+                    model_id,
+                    eff,
+                    __event_emitter__,
+                    __request__,
+                    __user__,
+                    __metadata__,
+                )
+            finally:
+                if __event_emitter__:
+                    await __event_emitter__(
+                        {"type": "status", "data": {"description": "", "done": True}}
+                    )
+
+        # Speech-to-text models transcribe the audio attached to the message.
+        if self._nonchat_kind.get(catalog_id) == "transcription":
+            if is_task_call:
+                if __event_emitter__:
+                    await __event_emitter__(
+                        {"type": "status", "data": {"description": "", "done": True}}
+                    )
+                return "Transcription"
+            try:
+                return await self._run_transcription(
+                    body, model_id, eff, __event_emitter__, __user__, __files__
+                )
+            finally:
+                if __event_emitter__:
+                    await __event_emitter__(
+                        {"type": "status", "data": {"description": "", "done": True}}
+                    )
+
+        # Non-chat models (embeddings / rerank / decisions) have no
         # /chat/completions endpoint — OpenRouter 400/404s them. Return a clear,
         # actionable message instead of the raw upstream error. (speech/video/
         # audio/image are handled by their own flows above.)
@@ -2403,9 +2581,8 @@ class Pipe:
             _endpoint = {
                 "embeddings": "/api/v1/embeddings",
                 "rerank": "/api/v1/rerank",
-                "transcription": "/api/v1/audio/transcriptions",
                 "moderation": "/api/v1/chat/completions moderation flow",
-                "decisions": "/api/alpha/decisions",
+                "decisions": "/api/v1/decisions",
                 "batch": "/api/v1/batches",
             }.get(_nonchat, "a dedicated endpoint")
             if __event_emitter__:
@@ -2691,8 +2868,10 @@ class Pipe:
         if result is None:
             return False
         meta = getattr(result, "meta", None)
-        saved = meta.get("profile_image_url") if isinstance(meta, dict) else getattr(
-            meta, "profile_image_url", None
+        saved = (
+            meta.get("profile_image_url")
+            if isinstance(meta, dict)
+            else getattr(meta, "profile_image_url", None)
         )
         return saved == icon_url
 
@@ -2702,8 +2881,8 @@ class Pipe:
 
         Open WebUI ≥ 0.4 made ``Models.{get,update,insert}_model_by_id``
         and ``Users.get_user_by_id`` async. ``_sync_model_icons`` runs
-        synchronously (called from the equally-sync ``pipes()``), and
-        the OWUI runtime invokes ``pipes()`` from a worker thread, so
+        synchronously (called from the equally-sync ``_list_models()``),
+        which ``pipes()`` runs in a worker thread, so
         there's no running event loop in this call site — we can safely
         drain the coroutine with ``asyncio.run``. Older OWUI versions
         return plain values; pass them through unchanged.
@@ -2714,7 +2893,7 @@ class Pipe:
             except RuntimeError:
                 # No running loop — safe to drive a fresh one.
                 return asyncio.run(value)
-            # Inside a running loop (unexpected for pipes()). Off-load
+            # Inside a running loop (unexpected for _list_models()). Off-load
             # to a worker thread that owns its own loop to avoid the
             # "asyncio.run() cannot be called from a running event loop"
             # error.
@@ -3005,7 +3184,9 @@ class Pipe:
                     rows += b"\x00\x00\x00\x00"
                     continue
                 gx, gy = (x - left) // scale, (y - top) // scale
-                lit = 0 <= gx < 5 and 0 <= gy < 7 and x >= left and y >= top and glyph[gy][gx] == "1"
+                lit = (
+                    0 <= gx < 5 and 0 <= gy < 7 and x >= left and y >= top and glyph[gy][gx] == "1"
+                )
                 rows += b"\xff\xff\xff\xff" if lit else bytes((red, green, blue, 255))
 
         def chunk(kind: bytes, data: bytes) -> bytes:
@@ -3100,7 +3281,9 @@ class Pipe:
         ``pipes()`` call). The endpoint returns a list of model IDs that have
         at least one Zero Data Retention provider endpoint.
         """
-        scope = (self._base, self._credential_fingerprint(self.valves.OPENROUTER_API_KEY or ""))
+        # Ciphertext changes at every encryption; identify the key itself.
+        key = EncryptedStr.decrypt(self.valves.OPENROUTER_API_KEY or "")
+        scope = (self._base, self._credential_fingerprint(key))
         if (
             self._zdr_model_ids is not None
             and self._zdr_cache_scope == scope
@@ -3509,10 +3692,12 @@ class Pipe:
     def _inject_cache_control(self, payload: dict, valves) -> None:
         """Inject Anthropic cache_control on the longest text chunk.
 
-        Applies to the first matching role (system, then user) with list-type
-        content. Only one chunk is tagged ('first match wins') to avoid
-        excessive cache entries. The TTL valve (5m/1h) is propagated into the
-        breakpoint so longer-lived caches are honoured by Anthropic.
+        Applies to the first matching role (system, then user). Open WebUI sends
+        plain-text messages as strings, which cannot carry a breakpoint: for
+        Claude models they become a single text chunk. Only one chunk is
+        tagged ('first match wins') to avoid excessive cache entries. The TTL
+        valve (5m/1h) is propagated into the breakpoint so longer-lived caches
+        are honoured by Anthropic.
         """
         ttl = (valves.ANTHROPIC_PROMPT_CACHE_TTL or "").strip().lower()
         cache_payload: dict = {"type": "ephemeral"}
@@ -3520,9 +3705,12 @@ class Pipe:
             cache_payload["ttl"] = ttl
         try:
             messages = payload.get("messages", [])
+            wrap_text = self._is_anthropic_model(payload.get("model") or "")
             for role in ("system", "user"):
                 for message in (msg for msg in messages if msg.get("role") == role):
                     content = message.get("content")
+                    if wrap_text and isinstance(content, str) and content.strip():
+                        content = message["content"] = [{"type": "text", "text": content}]
                     if not isinstance(content, list):
                         continue
                     longest_idx, longest_len = -1, -1
@@ -3643,6 +3831,26 @@ class Pipe:
         """Whether ``model_id`` has a tool-calling endpoint, per the catalog."""
         return self._model_has_cap(model_id, self._tool_capable_ids)
 
+    @staticmethod
+    def _tool_result_text(result, tool_type: Optional[str] = None) -> str:
+        """Serialize a tool result for the model, following OWUI's conventions.
+
+        External tool servers return ``(data, response_headers)``: the headers
+        are transport metadata and may hold cookies, so they never reach the
+        model. Embedded UI tools return ``(HTMLResponse, context)``.
+        """
+        if isinstance(result, tuple) and len(result) == 2:
+            if hasattr(result[0], "body") and hasattr(result[0], "status_code"):
+                result = result[1]
+            elif tool_type in ("external", "action", "terminal"):
+                result = result[0]
+        if isinstance(result, (dict, list, tuple)):
+            try:
+                return json.dumps(result, ensure_ascii=False, default=str)
+            except (TypeError, ValueError):
+                pass  # Non-string keys or cycles: fall back to repr.
+        return str(result)
+
     async def _execute_tool_calls(self, tool_calls, __tools__, __event_emitter__) -> list:
         """Execute model tool_calls in parallel; return one role:tool message each.
 
@@ -3702,10 +3910,11 @@ class Pipe:
                     result = await asyncio.to_thread(callable_fn, **args)
                 if inspect.isawaitable(result):
                     result = await result
+                content = self._tool_result_text(result, entry.get("type"))
             except Exception as exc:
                 _log_error("Tool execution failed", exc)
-                result = f"Error: tool '{name}' failed ({type(exc).__name__})"
-            return {"role": "tool", "tool_call_id": call_id, "content": str(result)}
+                content = f"Error: tool '{name}' failed ({type(exc).__name__})"
+            return {"role": "tool", "tool_call_id": call_id, "content": content}
 
         if not tool_calls:
             return []
@@ -3995,26 +4204,30 @@ class Pipe:
     ) -> List[str]:
         """Split cleaned text into provider-safe chunks (each <= max_chars).
 
-        Mirrors OWUI's response-splitting modes. Splitting only matters past the
-        provider input cap — a short message stays a single chunk. 'punctuation'
-        additionally merges a chunk into the previous one when the previous is
-        tiny (<4 words or <50 chars) to avoid degenerate one-word requests.
+        Every chunk is a separate paid request, so neighbouring sentences
+        ('punctuation') or paragraphs share one until it reaches
+        ``_TTS_GROUP_CHARS``; short texts stay whole. Chunks are slices of the
+        original text, which keeps the line breaks (and pauses) inside them.
+        'none' only hard-wraps at ``max_chars``.
         """
         if not text or not text.strip():
             return []
         mode = (mode or "punctuation").strip().lower()
         if mode == "none":
             pieces = [text]
-        elif mode == "paragraphs":
-            pieces = [p for p in _TTS_PARAGRAPH_SPLIT_RE.split(text) if p.strip()]
-        else:  # punctuation
-            raw = [s.strip() for s in _TTS_SENTENCE_SPLIT_RE.split(text) if s and s.strip()]
+        else:
+            boundary = _TTS_PARAGRAPH_SPLIT_RE if mode == "paragraphs" else _TTS_SENTENCE_SPLIT_RE
+            limit = min(_TTS_GROUP_CHARS, max_chars)
             pieces = []
-            for s in raw:
-                if pieces and (len(pieces[-1].split()) < 4 or len(pieces[-1]) < 50):
-                    pieces[-1] = pieces[-1] + " " + s
-                else:
-                    pieces.append(s)
+            start = end = cursor = 0
+            for stop, following in [m.span() for m in boundary.finditer(text)] + [
+                (len(text), len(text))
+            ]:
+                if end > start and stop - start > limit:
+                    pieces.append(text[start:end])
+                    start = cursor
+                end, cursor = stop, following
+            pieces.append(text[start:end])
         out: List[str] = []
         for p in pieces:
             p = p.strip()
@@ -4023,7 +4236,7 @@ class Pipe:
             if len(p) <= max_chars:
                 out.append(p)
             else:
-                out.extend(Pipe._hardwrap_text(p, max_chars))
+                out.extend(c for c in Pipe._hardwrap_text(p, max_chars) if c.strip())
         return out
 
     async def _owui_upload_bytes(
@@ -4298,12 +4511,14 @@ class Pipe:
         are capped at ``max_bytes`` (the remaining cumulative budget) so a long
         multi-chunk narration can't blow past ``_AUDIO_MAX_BYTES``.
         """
+        audio_format = "pcm" if model_id in self._tts_pcm_models else "mp3"
+        send_voice = bool(voice) and model_id not in self._tts_voiceless_models
         payload: dict = {
             "model": model_id,
             "input": chunk_text,
-            "response_format": "mp3",
+            "response_format": audio_format,
         }
-        if voice:
+        if send_voice:
             payload["voice"] = voice
         payload.update(copy.deepcopy(request_options or self._media_preferences({}, valves)))
         if speed is not None:
@@ -4365,6 +4580,26 @@ class Pipe:
                     detail = err.get("message", str(err)) if isinstance(err, dict) else str(err)
                 except Exception:
                     detail = (resp.text or "")[:300]
+                # Some providers reject mp3 (Gemini TTS) or any voice (Qwen Audio
+                # TTS Next) before synthesizing. Remember that per model and retry.
+                reason = str(detail).lower() if resp.status_code == 400 else ""
+                adapted = None
+                if audio_format == "mp3" and "response_format" in reason and "pcm" in reason:
+                    adapted = self._tts_pcm_models
+                elif send_voice and "no voice catalog" in reason:
+                    adapted = self._tts_voiceless_models
+                if adapted is not None:
+                    adapted.add(model_id)
+                    return self._tts_fetch_chunk(
+                        chunk_text,
+                        model_id,
+                        voice,
+                        speed,
+                        headers,
+                        valves,
+                        max_bytes,
+                        request_options,
+                    )
                 return (
                     f"OpenRouter Error: Speech synthesis failed (HTTP {resp.status_code}). {detail}",
                     b"",
@@ -4582,15 +4817,15 @@ class Pipe:
           2. Honour a per-message ``[voice=NAME]`` directive.
           3. Clean markup/emoji/code/LaTeX so the voice speaks prose, not
              "asterisk asterisk" or a URL read character-by-character.
-          4. Split past the provider's ~3900-char input cap and concatenate the
+          4. Split texts longer than ~1500 chars and concatenate the
              synthesized chunks back into ONE clip (we can't stream progressive
              players like OWUI's speaker button — we return a single message).
           5. Cache the hosted clip so identical text isn't re-billed/re-synthesized.
 
         We request ``response_format="mp3"`` (universally playable + naively
-        concatenable). If a provider ignores that and returns raw PCM (e.g.
-        Gemini-TTS via OpenRouter), the concatenated samples are wrapped in a
-        single WAV container instead — raw PCM concatenation is exact.
+        concatenable). Providers that reject mp3 (Gemini TTS) are retried as raw
+        PCM. PCM samples, requested or not, are concatenated and wrapped in a
+        single WAV container — raw PCM concatenation is exact.
         """
         source = getattr(valves, "TTS_SOURCE", None) or "auto"
         catalog_id = self._catalog_id(model_id)
@@ -4769,6 +5004,8 @@ class Pipe:
                 )
                 if not err and audio_bytes:
                     saved.append((audio_bytes, content_type, cg))
+                    # The recovery window starts at the latest paid chunk.
+                    pending["ts"] = time.monotonic()
             if err:
                 pending["blocked"] = any(
                     s in err for s in ("timed out", "request failed", "download failed")
@@ -4821,6 +5058,7 @@ class Pipe:
             request, user, metadata, audio_out, content_type=out_ct
         )
         if not upload:
+            pending["ts"] = time.monotonic()
             return (
                 "OpenRouter Error: Speech generated but could not be persisted to "
                 "Open WebUI storage. Retry the same request within five minutes to retry storage without new synthesis."
@@ -4859,10 +5097,11 @@ class Pipe:
                     None,
                 )
             if response.status_code == 402:
-                return (
-                    "OpenRouter Error: Insufficient credits (HTTP 402). Top up your OpenRouter account or pick a cheaper video model.",
-                    None,
-                )
+                try:
+                    detail = response.json()
+                except ValueError:
+                    detail = None
+                return (_media_credit_error(detail), None)
             if response.status_code == 429:
                 return ("OpenRouter Error: Rate limited (HTTP 429). Try again in a moment.", None)
             if 300 <= response.status_code < 400:
@@ -4990,6 +5229,337 @@ class Pipe:
             if response is not None:
                 response.close()
 
+    @staticmethod
+    def _latest_user_media(body: dict) -> dict:
+        """Collect image, audio and video inputs from the latest user message.
+
+        Open WebUI inlines attached images, and audio/video when the matching
+        model capability is on. It has already checked file access, so only
+        inline data and public http(s) URLs are accepted here.
+        """
+        media: dict = {"image": [], "audio": [], "video": []}
+        message = next(
+            (
+                m
+                for m in reversed(body.get("messages") or [])
+                if isinstance(m, dict) and m.get("role") == "user"
+            ),
+            {},
+        )
+        content = message.get("content")
+        for part in content if isinstance(content, list) else []:
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            block = part.get(kind) if isinstance(kind, str) else None
+            if not isinstance(block, dict):
+                continue
+            if kind == "input_audio":
+                data, fmt = block.get("data"), block.get("format")
+                if isinstance(data, str) and data and isinstance(fmt, str) and fmt:
+                    media["audio"].append({"data": data, "format": fmt.lower()})
+            elif kind in ("image_url", "video_url"):
+                url = block.get("url")
+                if isinstance(url, str) and url.lower().startswith(
+                    ("data:", "https://", "http://")
+                ):
+                    media[kind.removesuffix("_url")].append(url)
+        return media
+
+    @staticmethod
+    def _take_media_links(prompt: str, media: dict) -> str:
+        """Move https links to audio/video files from the prompt into ``media``.
+
+        Most video models accept these inputs only as public links. OpenRouter
+        or the provider downloads them; the pipe never fetches them.
+        """
+
+        def take(match):
+            kind = "video" if match.group(1).lower() in _VIDEO_LINK_EXTENSIONS else "audio"
+            media[kind].append(match.group(0))
+            return ""
+
+        return _MEDIA_LINK_RE.sub(take, prompt).strip()
+
+    @staticmethod
+    def _video_inputs(media: dict, meta: dict) -> dict:
+        """Map attached media to the /videos `frame_images` / `input_references`.
+
+        Several providers reject both fields together, so only one is sent. One
+        image is the first frame and two are the first and last frame when the
+        model accepts them; everything else is a reference.
+        """
+        images = media["image"]
+        # Unknown metadata: the first frame is the most widely supported input.
+        frames = meta.get("supported_frame_images") if meta else ["first_frame"]
+        wanted = ["first_frame", "last_frame"][: len(images)]
+        if (
+            images
+            and len(images) <= 2
+            and not media["audio"]
+            and not media["video"]
+            and all(frame in (frames or []) for frame in wanted)
+        ):
+            return {
+                "frame_images": [
+                    {"type": "image_url", "image_url": {"url": url}, "frame_type": frame}
+                    for url, frame in zip(images, wanted)
+                ]
+            }
+        references = [{"type": "image_url", "image_url": {"url": url}} for url in images]
+        references += [{"type": "video_url", "video_url": {"url": url}} for url in media["video"]]
+        for audio in media["audio"]:
+            url = audio
+            if isinstance(audio, dict):
+                mime = _AUDIO_FORMAT_TO_MIME.get(audio["format"], "audio/" + audio["format"])
+                url = f"data:{mime};base64,{audio['data']}"
+            references.append({"type": "audio_url", "audio_url": {"url": url}})
+        return {"input_references": references} if references else {}
+
+    def _video_model_meta(self, catalog_id: str, valves) -> dict:
+        """Return the /videos/models entry, or {} when discovery is unavailable."""
+        if not self._video_meta or time.monotonic() - self._video_meta_ts > _VIDEO_META_TTL:
+            response = None
+            try:
+                response = self._session.get(
+                    f"{self.videos_url}/models",
+                    headers=self._build_headers(include_content_type=False, valves=valves),
+                    timeout=min(valves.REQUEST_TIMEOUT, 15),
+                    allow_redirects=False,
+                )
+                data = response.json().get("data") if response.status_code == 200 else None
+                if isinstance(data, list):
+                    self._video_meta = {
+                        entry["id"]: entry
+                        for entry in data
+                        if isinstance(entry, dict) and entry.get("id")
+                    }
+                    self._video_meta_ts = time.monotonic()
+            except Exception as exc:
+                _log_error("Video model discovery failed", exc)
+            finally:
+                if response is not None:
+                    response.close()
+        return self._video_meta.get(catalog_id) or {}
+
+    def _media_post_json(
+        self, label: str, url: str, headers: dict, payload: dict, timeout, max_bytes: int
+    ) -> tuple:
+        """POST a billable media request once and return ``(error, json_object)``.
+
+        Runs in a worker thread. Nothing is retried: a lost response may already
+        have been billed.
+        """
+        response = None
+        unknown = " Its outcome is unknown; check OpenRouter history before retrying."
+        try:
+            response = self._session.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=timeout,
+                stream=True,
+                allow_redirects=False,
+            )
+            status = response.status_code
+            if status in (401, 403):
+                return (
+                    f"OpenRouter Error: Authentication failed (HTTP {status}). Check OPENROUTER_API_KEY.",
+                    None,
+                )
+            if status == 429:
+                return ("OpenRouter Error: Rate limited (HTTP 429). Try again in a moment.", None)
+            if 300 <= status < 400:
+                return (f"OpenRouter Error: {label} redirect rejected.", None)
+            body = bytearray()
+            for part in response.iter_content(chunk_size=64 * 1024):
+                body.extend(part)
+                if len(body) > max_bytes:
+                    return (f"OpenRouter Error: {label} response is too large.", None)
+            try:
+                data = json.loads(bytes(body))
+            except ValueError:
+                data = None
+            if status == 402:
+                return (_media_credit_error(data), None)
+            if status >= 400:
+                err = data.get("error") if isinstance(data, dict) else None
+                detail = err.get("message") if isinstance(err, dict) else err
+                return (
+                    f"OpenRouter Error: {label} failed (HTTP {status}). {_safe_detail(detail or '')}",
+                    None,
+                )
+            if not isinstance(data, dict):
+                return (f"OpenRouter Error: {label} returned an invalid response.", None)
+            return (None, data)
+        except requests.exceptions.Timeout:
+            return (f"OpenRouter Error: {label} timed out after {timeout}s.{unknown}", None)
+        except requests.exceptions.RequestException as exc:
+            _log_error(f"{label} request failed", exc)
+            return (f"OpenRouter Error: {label} request failed (see server logs).{unknown}", None)
+        finally:
+            if response is not None:
+                response.close()
+
+    @staticmethod
+    def _uses_images_endpoint(model_meta: dict) -> bool:
+        """True when the catalog lists /images but no chat endpoint for a model."""
+        endpoints = model_meta.get("endpoints")
+        if not isinstance(endpoints, list):
+            return False
+        paths = [path for path in endpoints if isinstance(path, str)]
+        return any(path.endswith(_API_PATH_IMAGES) for path in paths) and not any(
+            path.endswith(_API_PATH_CHAT) for path in paths
+        )
+
+    async def _run_image_generation(
+        self, body: dict, model_id: str, valves, emitter, request, user, metadata
+    ) -> str:
+        """Generate or edit images through /images and return their markdown.
+
+        The prompt and the reference images come from the latest user message.
+        """
+        prompt = self._extract_video_prompt(body)
+        references = self._latest_user_media(body)["image"]
+        if not prompt and not references:
+            return "OpenRouter Error: Image generation requires a text prompt or an image."
+        preflight = await self._media_preflight(request, user, metadata)
+        if preflight:
+            return preflight
+        try:
+            routed = self._prepare_payload(body, valves)
+        except ValueError as exc:
+            return f"OpenRouter Error: {exc}"
+
+        payload: dict = {"model": model_id}
+        if prompt:
+            payload["prompt"] = prompt
+        if references:
+            payload["input_references"] = [
+                {"type": "image_url", "image_url": {"url": url}} for url in references
+            ]
+        for key in _IMAGE_BODY_KEYS:
+            if body.get(key) is not None:
+                payload[key] = body[key]
+        provider = {
+            key: value
+            for key, value in (routed.get("provider") or {}).items()
+            if key in _IMAGE_PROVIDER_KEYS
+        }
+        if provider:
+            payload["provider"] = provider
+        if body.get("openrouter_session_id"):
+            payload["session_id"] = body["openrouter_session_id"]
+
+        if emitter:
+            await emitter(
+                {"type": "status", "data": {"description": "Generating image...", "done": False}}
+            )
+        error, data = await self._io(
+            self._media_post_json,
+            "Image generation",
+            self.images_url,
+            self._build_headers(model_id=model_id, valves=valves),
+            payload,
+            max(valves.REQUEST_TIMEOUT, _MEDIA_MIN_TIMEOUT),
+            _IMAGE_MAX_BYTES * 4,
+        )
+        if error:
+            return error
+        images = []
+        for item in data.get("data") or []:
+            encoded = item.get("b64_json") if isinstance(item, dict) else None
+            if isinstance(encoded, str) and encoded:
+                mime = item.get("media_type") or "image/png"
+                images.append({"image_url": {"url": f"data:{mime};base64,{encoded}"}})
+        message: dict = {"content": None, "images": images}
+        try:
+            await self._emit_image_files(emitter, message, request, user, metadata)
+        except ValueError:
+            return "OpenRouter Error: Generated images exceeded their size/count limit."
+        if not _format_image_output(message["images"]):
+            return "OpenRouter Error: Image generation returned no displayable image."
+        await self._prefetch_credit_if_enabled(valves)
+        result = {"choices": [{"message": message}], "usage": data.get("usage") or {}}
+        return self._format_final_message(result, payload, valves)
+
+    async def _attached_audio(self, files, user) -> tuple:
+        """Load the last audio file attached to the chat as ``(error, audio)``.
+
+        ``files`` comes from the client, so the stored owner must match the user.
+        """
+        user_id = user.get("id") if isinstance(user, dict) else None
+        for item in reversed(files or []):
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            try:
+                from open_webui.models.files import Files
+                from open_webui.storage.provider import Storage
+
+                record = await asyncio.to_thread(Files.get_file_by_id, item["id"])
+                if inspect.isawaitable(record):
+                    record = await record
+                if record is None or not user_id or record.user_id != user_id or not record.path:
+                    continue
+                mime = str((record.meta or {}).get("content_type") or "")
+                fmt = _TRANSCRIPTION_FORMATS.get(mime.split(";", 1)[0].strip().lower())
+                if not fmt:
+                    continue
+
+                def read(path):
+                    with open(Storage.get_file(path), "rb") as handle:
+                        return handle.read(_TRANSCRIPTION_MAX_BYTES + 1)
+
+                raw = await asyncio.to_thread(read, record.path)
+            except Exception as exc:
+                _log_error("Attached audio could not be read", exc)
+                return ("OpenRouter Error: The attached audio could not be read.", None)
+            return (None, {"data": base64.b64encode(raw).decode("ascii"), "format": fmt})
+        return (None, None)
+
+    async def _run_transcription(self, body, model_id, valves, emitter, user, files) -> str:
+        """Transcribe the audio attached to the latest user message."""
+        inline = self._latest_user_media(body)["audio"]
+        error, audio = (None, inline[-1]) if inline else await self._attached_audio(files, user)
+        if error:
+            return error
+        if not audio:
+            return (
+                f"OpenRouter Error: '{model_id}' transcribes speech. "
+                "Attach an audio file to your message."
+            )
+        if len(audio["data"]) > (_TRANSCRIPTION_MAX_BYTES + 2) // 3 * 4:
+            limit = _TRANSCRIPTION_MAX_BYTES // (1024 * 1024)
+            return f"OpenRouter Error: The attached audio is larger than {limit} MB."
+        payload = {"model": model_id, "input_audio": audio}
+        payload.update(self._media_preferences(body, valves))
+        if isinstance(body.get("language"), str) and body["language"]:
+            payload["language"] = body["language"]
+        if emitter:
+            await emitter(
+                {"type": "status", "data": {"description": "Transcribing audio...", "done": False}}
+            )
+        error, data = await self._io(
+            self._media_post_json,
+            "Transcription",
+            self.transcriptions_url,
+            self._build_headers(model_id=model_id, valves=valves),
+            payload,
+            max(valves.REQUEST_TIMEOUT, _MEDIA_MIN_TIMEOUT),
+            _TRANSCRIPTION_MAX_BYTES,
+        )
+        if error:
+            return error
+        text = data.get("text")
+        if not isinstance(text, str):
+            return "OpenRouter Error: Transcription returned an invalid response."
+        await self._prefetch_credit_if_enabled(valves)
+        result = {
+            "choices": [{"message": {"content": text.strip() or "(No speech detected.)"}}],
+            "usage": data.get("usage") or {},
+        }
+        return self._format_final_message(result, payload, valves)
+
     async def _run_video_generation(
         self,
         body: dict,
@@ -5016,7 +5586,9 @@ class Pipe:
         if provider.get("zdr") or provider.get("data_collection") == "deny":
             return "OpenRouter Error: Video generation retains data and cannot satisfy the requested privacy policy."
         prompt = self._extract_video_prompt(body)
-        if not prompt:
+        media = self._latest_user_media(body)
+        prompt = self._take_media_links(prompt, media)
+        if not prompt and not any(media.values()):
             return "OpenRouter Error: Video generation requires a non-empty text prompt."
         preflight = await self._media_preflight(request, user, metadata)
         if preflight:
@@ -5025,12 +5597,28 @@ class Pipe:
         headers = self._build_headers(model_id=model_id, valves=valves)
         # /videos expects flat params, not chat messages. Forward only the
         # video-specific knobs OpenRouter recognizes if the caller set them.
-        payload: dict = {"model": model_id, "prompt": prompt}
+        payload: dict = {"model": model_id}
+        if prompt:
+            payload["prompt"] = prompt
+        if any(media.values()):
+            meta = await self._io(self._video_model_meta, self._catalog_id(model_id), valves)
+            payload.update(self._video_inputs(media, meta))
         if provider.get("options"):
             payload["provider"] = {"options": provider["options"]}
         if preferences.get("session_id"):
             payload["session_id"] = preferences["session_id"]
-        for key in ("duration", "resolution", "aspect_ratio", "generate_audio", "seed"):
+        for key in (
+            "duration",
+            "resolution",
+            "aspect_ratio",
+            "generate_audio",
+            "seed",
+            "size",
+            "quality",
+            "task",
+            "upscale_factor",
+            "creativity",
+        ):
             if key in body and body[key] is not None:
                 payload[key] = body[key]
 
@@ -5057,6 +5645,16 @@ class Pipe:
             if error:
                 if "timed out" in error or "outcome may be unknown" in error:
                     self._video_pending[recovery_key] = {"ts": time.monotonic(), "blocked": True}
+                if re.search(r"requires? \w+ input|input is required", error):
+                    error += (
+                        " Attach the file to your message. For audio and video files, also enable"
+                        " this model's 'Audio Input' or 'Video Input' capability in Open WebUI."
+                    )
+                elif "Only HTTPS URLs are allowed" in error:
+                    error += (
+                        " This model does not accept attached audio or video files. Write a public"
+                        " https:// link to the file in your message instead."
+                    )
                 return error
             pending = {"ts": time.monotonic(), "job": job}
             self._video_pending[recovery_key] = pending
@@ -5127,6 +5725,9 @@ class Pipe:
             consecutive_errors = 0
             job = polled
             pending["job"] = job
+            # A job may outlive the recovery window counted from its submission;
+            # an expired entry would make a retry submit (and bill) a new job.
+            pending["ts"] = time.monotonic()
 
             status = job.get("status")
             if not isinstance(status, str):
@@ -5171,6 +5772,7 @@ class Pipe:
             request, user, metadata, video_bytes, content_type=content_type
         )
         if not upload:
+            pending["ts"] = time.monotonic()
             # No OWUI runtime context (rare) — fall back to an explanatory
             # message rather than embedding a signed OpenRouter URL that
             # would 401 once the user's browser tries to load it.
@@ -5249,6 +5851,8 @@ class Pipe:
         images = self._merge_stream_images([], message.get("images") or [])
         if not images:
             return False
+        # The merge returns copies: the formatter must read the rewritten ones.
+        message["images"] = images
         changed = False
         for img in images:
             if not isinstance(img, dict):
@@ -5266,6 +5870,9 @@ class Pipe:
                 "image/jpg",
                 "image/webp",
                 "image/gif",
+                # Vector models return only SVG. Open WebUI serves it as an
+                # attachment, so it renders as an image but never as a document.
+                "image/svg+xml",
             }:
                 continue
             if len(m.group(2)) > ((_IMAGE_MAX_BYTES + 2) // 3) * 4:
@@ -5496,40 +6103,28 @@ class Pipe:
             res["usage"] = copy.deepcopy(total_usage)
             res["generation_ids"] = list(generation_ids)
 
-        for _ in range(max_iter):
+        async def finish(res):
+            message = res["choices"][0].get("message")
             try:
-                resp = await self._call_request_async(False, headers, payload, valves)
-                try:
-                    res = await asyncio.to_thread(resp.json)
-                finally:
-                    if hasattr(resp, "close"):
-                        await asyncio.to_thread(resp.close)
-            except requests.exceptions.Timeout:
-                return f"OpenRouter Error: Request timed out after {valves.REQUEST_TIMEOUT}s. Try increasing REQUEST_TIMEOUT or retry."
-            except requests.exceptions.HTTPError as exc:
-                return self._format_http_error(exc)
-            except Exception as exc:  # pragma: no cover
-                _log_error("Tool round request failed", exc)
-                return "OpenRouter Error: Internal request error (see server logs)."
-
-            if "error" in res and not res.get("choices"):
-                err = res["error"]
-                msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
-                return f"OpenRouter Error: {msg}"
-
-            choices = res.get("choices") or []
-            account(res)
-            message = choices[0].get("message", {}) if choices else {}
-            tool_calls = message.get("tool_calls")
-            if not tool_calls:
                 await self._emit_image_files(
                     __event_emitter__, message, __request__, __user__, __metadata__
                 )
-                await self._emit_citation_events(
-                    __event_emitter__, _collect_citations(res, message)
-                )
-                await self._prefetch_credit_if_enabled(valves)
-                return self._format_final_message(res, payload, valves)
+            except ValueError:
+                return "OpenRouter Error: Generated images exceeded their size/count limit."
+            await self._emit_citation_events(__event_emitter__, _collect_citations(res, message))
+            await self._prefetch_credit_if_enabled(valves)
+            return self._format_final_message(res, payload, valves)
+
+        for _ in range(max_iter):
+            res = await self._io(self._non_stream_fetch, headers, payload, valves)
+            if isinstance(res, str):
+                return res
+
+            account(res)
+            message = res["choices"][0].get("message")
+            tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
+            if not tool_calls:
+                return await finish(res)
 
             tool_msgs = await self._execute_tool_calls(tool_calls, __tools__, __event_emitter__)
             # Build a clean assistant message instead of forwarding the
@@ -5542,34 +6137,14 @@ class Pipe:
             payload["messages"].extend(tool_msgs)
 
         # Cap reached while still requesting tools: one last call, then a note.
-        # Mirror the per-iteration try/except so Timeout and HTTPError get
-        # the same friendly wrappers — previously this branch caught only
-        # ``Exception`` and dropped to a generic message even for plain
-        # network timeouts.
-        try:
-            final_payload = copy.deepcopy(payload)
-            final_payload.pop("tools", None)
-            final_payload.pop("tool_choice", None)
-            resp = await self._call_request_async(False, headers, final_payload, valves)
-            try:
-                res = await asyncio.to_thread(resp.json)
-            finally:
-                if hasattr(resp, "close"):
-                    await asyncio.to_thread(resp.close)
-        except requests.exceptions.Timeout:
-            return f"OpenRouter Error: Request timed out after {valves.REQUEST_TIMEOUT}s. Try increasing REQUEST_TIMEOUT or retry."
-        except requests.exceptions.HTTPError as exc:
-            return self._format_http_error(exc)
-        except Exception as exc:  # pragma: no cover
-            _log_error("Final tool request failed", exc)
-            return "OpenRouter Error: Internal request error (see server logs)."
-        _choices = res.get("choices") or []
+        final_payload = copy.deepcopy(payload)
+        final_payload.pop("tools", None)
+        final_payload.pop("tool_choice", None)
+        res = await self._io(self._non_stream_fetch, headers, final_payload, valves)
+        if isinstance(res, str):
+            return res
         account(res)
-        _msg = _choices[0].get("message", {}) if _choices else {}
-        await self._emit_image_files(__event_emitter__, _msg, __request__, __user__, __metadata__)
-        await self._emit_citation_events(__event_emitter__, res.get("citations") or [])
-        await self._prefetch_credit_if_enabled(valves)
-        final = self._format_final_message(res, payload, valves)
+        final = await finish(res)
         if final.startswith("OpenRouter Error:"):
             return final
         return final + "\n\n---\n*Tool calling stopped: reached MAX_TOOL_ITERATIONS.*"
@@ -5993,10 +6568,6 @@ class Pipe:
         if last_exc:
             raise last_exc  # pragma: no cover
         raise RuntimeError("OpenRouter Error: request not completed")  # pragma: no cover
-
-    async def _call_request_async(self, stream, headers, payload, valves) -> requests.Response:
-        """Run the blocking _retryable_request (incl. retry sleeps) off the event loop."""
-        return await self._io(self._retryable_request, headers, payload, stream, valves)
 
     def _format_http_error(self, exc: requests.exceptions.HTTPError) -> str:
         """Format an HTTP error into a user-friendly message."""

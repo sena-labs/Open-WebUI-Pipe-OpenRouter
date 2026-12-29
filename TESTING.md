@@ -201,7 +201,7 @@ visual playback remain separate manual checks; no test silently spends at import
 |---|--------|-----------------|
 | 11.1 | Set `ENABLE_CACHE_CONTROL = true`, send a long prompt with list-type content | The longest text chunk receives `"cache_control": {"type": "ephemeral"}` |
 | 11.2 | `ENABLE_CACHE_CONTROL = false` | No modification to messages |
-| 11.3 | Send a message with plain string content + cache enabled | No crash, cache not applied (list-type content only) |
+| 11.3 | Send a message with plain string content + cache enabled | Claude models: the system prompt (or first user message) becomes one text chunk with `cache_control`. Other models: message unchanged |
 
 ---
 
@@ -387,6 +387,11 @@ visual playback remain separate manual checks; no test silently spends at import
 | 27.2 | Generate video while another request runs | Submit, poll and download do not block the event loop |
 | 27.3 | Exercise HTTP errors, timeout and over-size downloads with mocks | Friendly errors, byte caps enforced and responses closed |
 | 27.4 | Exercise media redirects with mocks | Redirect rejected; no redirected media request |
+| 27.5 | Attach an image to a video model | The image is the first frame, or a reference when frames are unsupported |
+| 27.6 | Write a public `https://….mp4` link to a video-editing model | The link is sent as `input_references` and removed from the prompt |
+| 27.7 | Attach a video to a model that accepts only links | Clear message asking for a public `https://` link |
+| 27.8 | Select a model that lists only `/images`; also attach an image to edit | Inline image, one `/images` request, no request for background tasks |
+| 27.9 | Attach audio to a transcription model, then send text only | Transcript; then a message asking for an audio file |
 
 ## Quick pre-release checklist
 
@@ -407,7 +412,7 @@ visual playback remain separate manual checks; no test silently spends at import
 - [ ] Model prefix applied and removable
 - [ ] Fallback models present in payload
 - [ ] Middle-out present in payload
-- [ ] Cache control applied on list-type message content
+- [ ] Cache control applied on list-type content, and on plain-text messages for Claude models
 - [ ] Provider/reasoning merge preserves privacy, options and explicit controls
 - [ ] Speech carries supported privacy policy; incompatible video sends no submit
 - [ ] Signed reasoning survives streamed/non-streamed native-tool rounds

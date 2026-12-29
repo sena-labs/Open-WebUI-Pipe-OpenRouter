@@ -1,7 +1,10 @@
 """Audit regressions: actual trust boundaries and observable runtime behavior."""
 
 import asyncio
+import base64
 import contextlib
+import copy
+import inspect
 import io
 import json
 import os
@@ -334,7 +337,7 @@ class AuditRegressions(unittest.IsolatedAsyncioTestCase):
             self.pipe._catalog = {"test/chat": {"id": "test/chat"}}
             return [{"id": "test/chat"}]
 
-        self.pipe.pipes = Mock(side_effect=populate)
+        self.pipe._list_models = Mock(side_effect=populate)
         self.pipe._run_speech_generation = AsyncMock(return_value="speech")
         first = asyncio.create_task(self.pipe.pipe(self.body))
         try:
@@ -346,18 +349,18 @@ class AuditRegressions(unittest.IsolatedAsyncioTestCase):
             release.set()
             self.assertEqual(await first, "speech")
             self.assertEqual(await second, "speech")
-            self.assertEqual(self.pipe.pipes.call_count, 1)
+            self.assertEqual(self.pipe._list_models.call_count, 1)
         finally:
             release.set()
 
     async def test_failed_bootstrap_is_retryable_and_looks_up_missing_metadata(self):
         self.pipe._lazy_populated = False
-        self.pipe.pipes = Mock(return_value=[{"id": "error"}])
+        self.pipe._list_models = Mock(return_value=[{"id": "error"}])
         await self.pipe._ensure_catalog()
         self.assertFalse(self.pipe._lazy_populated)
         self.pipe._bootstrap_retry_at = 0
         await self.pipe._ensure_catalog()
-        self.assertEqual(self.pipe.pipes.call_count, 2)
+        self.assertEqual(self.pipe._list_models.call_count, 2)
 
     def test_blank_personal_key_inherits_admin(self):
         for value in ("", "   "):
@@ -427,7 +430,7 @@ class AuditRegressions(unittest.IsolatedAsyncioTestCase):
             "messages": [
                 {
                     "role": "user",
-                    "content": "First paragraph for recovery.\nSecond paragraph for recovery.",
+                    "content": "First paragraph. " * 60 + "\n" + "Second paragraph. " * 60,
                 }
             ]
         }
@@ -610,7 +613,7 @@ class AuditRegressions(unittest.IsolatedAsyncioTestCase):
     async def test_null_round_cost_is_marked_incomplete(self):
         call = {"id": "c", "function": {"name": "clock", "arguments": "{}"}}
         self.pipe.valves.SHOW_COST_INFO = True
-        self.pipe._call_request_async = AsyncMock(
+        self.pipe._retryable_request = Mock(
             side_effect=[
                 MediaResponse(
                     {"choices": [{"message": {"tool_calls": [call]}}], "usage": {"cost": 0.02}}
@@ -656,7 +659,7 @@ class AuditRegressions(unittest.IsolatedAsyncioTestCase):
                 }
             )
         )
-        self.assertEqual([m["id"] for m in self.pipe.pipes()], ["test/chat"])
+        self.assertEqual([m["id"] for m in self.pipe._list_models()], ["test/chat"])
 
     def test_opaque_identity_does_not_flush_at_64_credentials(self):
         first = self.pipe._credential_fingerprint("audit-stable-credential")
@@ -685,6 +688,554 @@ class AuditRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class AsyncEntryPointTests(unittest.IsolatedAsyncioTestCase):
+    """OWUI 0.14 contract, concurrency and paid-media recovery regressions."""
+
+    async def asyncSetUp(self):
+        guard = patch.object(
+            requests.sessions.Session, "request", side_effect=AssertionError("Unexpected live HTTP")
+        )
+        guard.start()
+        self.addCleanup(guard.stop)
+        self.pipe = mod.Pipe()
+        self.addCleanup(self.pipe._session.close)
+        self.pipe.valves.OPENROUTER_API_KEY = "audit-test-key"
+        self.pipe.valves.SYNC_PROVIDER_ICONS = False
+        self.pipe.valves.SHOW_COST_INFO = False
+        self.pipe._validate_api_key = Mock(return_value=None)
+        self.pipe._media_preflight = AsyncMock(return_value=None)
+
+    def catalog(self, *_args, **_kwargs):
+        return MediaResponse({"data": [{"id": "a/b", "name": "B"}]})
+
+    def test_every_owui_hook_is_async(self):
+        for name in ("pipe", "pipes", "inlet", "request", "outlet", "stream", "action", "event"):
+            hook = getattr(mod.Pipe, name, None)
+            if callable(hook):
+                self.assertTrue(inspect.iscoroutinefunction(hook), name)
+
+    async def test_model_listing_leaves_event_loop_responsive(self):
+        release = threading.Event()
+
+        def slow(*args, **kwargs):
+            self.assertTrue(release.wait(5))
+            return self.catalog()
+
+        self.pipe._session.get = slow
+        listing = asyncio.create_task(self.pipe.pipes())
+        await asyncio.sleep(0.02)
+        self.assertFalse(listing.done())  # The loop got here while HTTP was blocked.
+        release.set()
+        self.assertEqual([m["id"] for m in await listing], ["a/b"])
+
+    async def test_concurrent_listings_share_one_refresh(self):
+        started, release = threading.Event(), threading.Event()
+
+        def slow(*args, **kwargs):
+            started.set()
+            release.wait(5)
+            return self.catalog()
+
+        self.pipe._session.get = Mock(side_effect=slow)
+        tasks = [asyncio.create_task(self.pipe.pipes()) for _ in range(5)]
+        await asyncio.to_thread(started.wait, 5)
+        tasks[0].cancel()  # A disconnected client must not cancel the others.
+        release.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        self.assertIsInstance(results[0], asyncio.CancelledError)
+        self.assertTrue(all(r[0]["id"] == "a/b" for r in results[1:]))
+        self.assertEqual(self.pipe._session.get.call_count, 1)
+
+    async def test_listing_does_not_wait_for_busy_chat_workers(self):
+        release = threading.Event()
+        self.pipe._session.get = Mock(side_effect=self.catalog)
+        busy = [asyncio.create_task(self.pipe._io(release.wait, 5)) for _ in range(mod._IO_WORKERS)]
+        await asyncio.sleep(0.02)
+        try:
+            models = await asyncio.wait_for(self.pipe.pipes(), 2)
+            self.assertEqual(models[0]["id"], "a/b")
+        finally:
+            release.set()
+            await asyncio.gather(*busy)
+
+    async def test_chat_is_served_while_forty_others_wait_on_the_model(self):
+        release = threading.Event()
+        waiting = [asyncio.create_task(self.pipe._io(release.wait, 5)) for _ in range(40)]
+        await asyncio.sleep(0.02)
+        try:
+            self.assertEqual(await asyncio.wait_for(self.pipe._io(lambda: "served"), 2), "served")
+        finally:
+            release.set()
+            await asyncio.gather(*waiting)
+
+    async def test_valves_saved_during_refresh_are_not_masked_by_cache(self):
+        def get(*args, **kwargs):
+            return self.catalog()
+
+        expand = self.pipe._expand_variant_models
+
+        def save_valves(models, prefix):
+            self.pipe.valves = self.pipe.valves.model_copy(update={"MODEL_PREFIX": "NEW "})
+            return expand(models, prefix)
+
+        self.pipe._session.get = get
+        self.pipe._expand_variant_models = save_valves
+        await self.pipe.pipes()
+        self.pipe._expand_variant_models = expand
+        self.assertEqual((await self.pipe.pipes())[0]["name"], "NEW B")
+
+    def test_key_validation_accepts_any_error_shape(self):
+        del self.pipe._validate_api_key
+        for body in ({"error": "No auth"}, {"error": None}, ["bad"]):
+            self.pipe._key_validation_cache.clear()
+            self.pipe._session.get = Mock(return_value=MediaResponse(body, status=401))
+            self.assertIn("HTTP 401", self.pipe._validate_api_key(self.pipe.valves))
+
+    def test_zdr_cache_survives_reencryption_of_the_same_key(self):
+        self.pipe._session.get = Mock(return_value=MediaResponse({"data": ["a/b"]}))
+        with patch.dict(os.environ, {"WEBUI_SECRET_KEY": "audit-secret"}):
+            for _ in range(3):
+                self.pipe.valves = mod.Pipe.Valves(OPENROUTER_API_KEY="audit-key")
+                self.pipe._load_zdr_model_ids()
+        self.assertEqual(self.pipe._session.get.call_count, 1)
+
+    def test_speech_cleaning_is_linear_on_blank_lines(self):
+        started = time.perf_counter()
+        cleaned = mod.Pipe._clean_tts_text("- a" + "\n" * 90_000 + "  1. b\n\n > c")
+        self.assertLess(time.perf_counter() - started, 2)
+        self.assertEqual(cleaned, "a\nb\nc")
+
+    async def test_tool_results_hide_transport_headers_and_stay_json(self):
+        async def external():
+            return {"ok": True}, {"Set-Cookie": "session=private"}
+
+        async def plain():
+            return {"city": "Forlì", "note": None}
+
+        async def text():
+            return "as is"
+
+        tools = {
+            "external": {"callable": external, "type": "external"},
+            "plain": {"callable": plain},
+            "text": {"callable": text},
+        }
+        calls = [{"id": n, "function": {"name": n, "arguments": "{}"}} for n in tools]
+        replies = await self.pipe._execute_tool_calls(calls, tools, None)
+        self.assertEqual(
+            [r["content"] for r in replies],
+            ['{"ok": true}', '{"city": "Forlì", "note": null}', "as is"],
+        )
+
+    async def test_nonstream_tool_loop_handles_malformed_replies(self):
+        image = {"type": "image_url"}
+        images = [
+            {**image, "image_url": {"url": f"data:image/png;base64,AA{n:02d}"}} for n in range(20)
+        ]
+        for body, expected in (
+            ([1], "Invalid completion response"),
+            ({"choices": [{"message": None}]}, "Invalid completion message"),
+            ({"choices": [{"message": {"content": "x", "images": images}}]}, "size/count limit"),
+            ({"error": {"message": "Bearer audit-secret"}}, "[redacted]"),
+        ):
+            self.pipe._retryable_request = Mock(return_value=MediaResponse(body))
+            output = await self.pipe._run_tools_nonstream(
+                {}, {"messages": []}, self.pipe.valves, {}, None
+            )
+            self.assertIn(expected, output)
+            self.assertNotIn("audit-secret", output)
+
+    async def test_annotations_are_emitted_when_tool_cap_is_reached(self):
+        call = {"id": "c", "function": {"name": "clock", "arguments": "{}"}}
+        citation = {"type": "url_citation", "url_citation": {"url": "https://a.example"}}
+        self.pipe.valves.MAX_TOOL_ITERATIONS = 1
+        self.pipe._retryable_request = Mock(
+            side_effect=[
+                MediaResponse({"choices": [{"message": {"tool_calls": [call]}}]}),
+                MediaResponse(
+                    {"choices": [{"message": {"content": "Done", "annotations": [citation]}}]}
+                ),
+            ]
+        )
+        emitter = AsyncMock()
+        await self.pipe._run_tools_nonstream({}, {"messages": []}, self.pipe.valves, {}, emitter)
+        kinds = [c.args[0]["type"] for c in emitter.await_args_list]
+        self.assertEqual(kinds.count("citation"), 1)
+
+    async def test_long_video_job_is_not_resubmitted_after_storage_failure(self):
+        clock = [1000.0]
+        done = {"id": "j", "status": "completed", "unsigned_urls": ["https://openrouter.ai/v"]}
+
+        def poll(*args):
+            clock[0] += 400
+            return None, done
+
+        self.pipe._video_submit_job = Mock(return_value=(None, {"id": "j", "status": "pending"}))
+        self.pipe._video_poll_job = poll
+        self.pipe._video_download = Mock(return_value=(None, b"v", "video/mp4"))
+        self.pipe._owui_upload_bytes = AsyncMock(return_value=None)
+        body = {"messages": [{"role": "user", "content": "cat"}]}
+        with (
+            patch.object(mod.time, "monotonic", lambda: clock[0]),
+            patch.object(mod.asyncio, "sleep", AsyncMock()),
+        ):
+            for _ in range(2):
+                await self.pipe._run_video_generation(
+                    body, "x/v", self.pipe.valves, None, object(), {"id": "u"}, {"chat_id": "c"}
+                )
+        self.assertEqual(self.pipe._video_submit_job.call_count, 1)
+
+    async def test_long_speech_is_not_resynthesized_after_storage_failure(self):
+        clock = [1000.0]
+
+        def fetch(*args):
+            clock[0] += 200
+            return None, b"mp3", "audio/mpeg", ""
+
+        self.pipe._tts_fetch_chunk = Mock(side_effect=fetch)
+        self.pipe._owui_upload_bytes = AsyncMock(return_value=None)
+        self.pipe.valves.AUDIO_TTS_SPLIT = "none"
+        body = {"messages": [{"role": "user", "content": "word " * 1500}]}
+        with patch.object(mod.time, "monotonic", lambda: clock[0]):
+            for _ in range(2):
+                await self.pipe._synthesize_speech(
+                    body, "x/s", self.pipe.valves, None, object(), {"id": "u"}, {"chat_id": "c"}
+                )
+        self.assertEqual(self.pipe._tts_fetch_chunk.call_count, 2)
+
+    def test_cache_control_reaches_plain_text_claude_messages(self):
+        self.pipe.valves.ENABLE_CACHE_CONTROL = True
+        messages = [
+            {"role": "system", "content": "Long prompt"},
+            {"role": "user", "content": "Hi"},
+        ]
+        claude = self.pipe._prepare_payload(
+            {"model": "anthropic/claude", "messages": messages}, self.pipe.valves
+        )["messages"]
+        self.assertEqual(claude[0]["content"][0]["cache_control"]["type"], "ephemeral")
+        self.assertEqual(claude[0]["content"][0]["text"], "Long prompt")
+        self.assertEqual(claude[1]["content"], "Hi")
+        other = self.pipe._prepare_payload(
+            {"model": "openai/gpt", "messages": messages}, self.pipe.valves
+        )["messages"]
+        self.assertEqual(other, messages)
+
+
+class SpeechFormatTests(unittest.TestCase):
+    def setUp(self):
+        self.pipe = mod.Pipe()
+        self.pipe.valves.OPENROUTER_API_KEY = "sk-or-v1-test"
+        self.sent = []
+        self.voices = []
+
+    def _fetch(self, reply):
+        def post(url, *, json, **kwargs):
+            self.sent.append(json["response_format"])
+            self.voices.append(json.get("voice"))
+            return reply(json["response_format"])
+
+        with patch.object(self.pipe._session, "post", side_effect=post):
+            return self.pipe._tts_fetch_chunk(
+                "Hi.", "google/tts", "Zephyr", None, {}, self.pipe.valves, 1024, {}
+            )
+
+    @staticmethod
+    def _response(status, body, content_type):
+        response = requests.Response()
+        response.status_code = status
+        response.headers["Content-Type"] = content_type
+        response.raw = io.BytesIO(body)
+        return response
+
+    def _mp3_rejected(self, audio_format):
+        if audio_format == "mp3":
+            message = (
+                'response_format "mp3" is not supported by this provider. Supported: pcm, wav.'
+            )
+            body = json.dumps({"error": {"message": message, "code": 400}}).encode()
+            return self._response(400, body, "application/json")
+        return self._response(200, b"\x00\x01", "audio/pcm;rate=24000;channels=1")
+
+    def test_rejected_mp3_is_retried_as_pcm_and_remembered(self):
+        for _ in range(2):
+            err, audio, content_type, _ = self._fetch(self._mp3_rejected)
+            self.assertIsNone(err)
+            self.assertEqual(audio, b"\x00\x01")
+            self.assertTrue(content_type.startswith("audio/pcm"))
+        self.assertEqual(self.sent, ["mp3", "pcm", "pcm"])
+
+    def test_format_errors_are_not_retried_forever(self):
+        err, *_ = self._fetch(lambda _: self._mp3_rejected("mp3"))
+        self.assertIn("HTTP 400", err)
+        self.assertEqual(self.sent, ["mp3", "pcm"])
+
+    def test_rejected_voice_is_dropped_and_remembered(self):
+        message = "This model has no voice catalog and ignores `voice`. Remove `voice`."
+        body = json.dumps({"error": {"message": message, "code": 400}}).encode()
+
+        def reply(_):
+            if self.voices[-1]:
+                return self._response(400, body, "application/json")
+            return self._response(200, b"mp3", "audio/mpeg")
+
+        for _ in range(2):
+            self.assertIsNone(self._fetch(reply)[0])
+        self.assertEqual(self.voices, ["Zephyr", None, None])
+
+    def test_other_bad_requests_are_not_retried(self):
+        body = json.dumps({"error": {"message": "Unknown voice", "code": 400}}).encode()
+        err, *_ = self._fetch(lambda _: self._response(400, body, "application/json"))
+        self.assertIn("Unknown voice", err)
+        self.assertEqual(self.sent, ["mp3"])
+
+
+class GeneratedImageTests(unittest.IsolatedAsyncioTestCase):
+    async def test_reply_links_the_uploaded_file_instead_of_base64(self):
+        pipe = mod.Pipe()
+        pipe._owui_upload_bytes = AsyncMock(return_value=("f1", "/api/v1/files/f1/content"))
+        url = "data:image/jpeg;base64," + base64.b64encode(b"image").decode()
+        images = [{"type": "image_url", "image_url": {"url": url}}]
+        reply = {"choices": [{"message": {"content": None, "images": images}}]}
+        with patch.object(pipe, "_non_stream_fetch", return_value=copy.deepcopy(reply)):
+            result = await pipe._non_stream_with_events({}, {"model": "a/image"}, pipe.valves, None)
+        streamed = await pipe._stream_media_embeds(
+            {"images": copy.deepcopy(images)}, pipe.valves, None, None, None
+        )
+        for text in (result, streamed):
+            self.assertIn("/api/v1/files/f1/content", text)
+            self.assertNotIn("base64", text)
+
+
+class MediaEndpointTests(unittest.IsolatedAsyncioTestCase):
+    IMAGE = "data:image/png;base64," + base64.b64encode(b"png").decode()
+    USER = {"id": "u1"}
+    META = {"chat_id": "c1", "message_id": "m1"}
+
+    def setUp(self):
+        self.pipe = mod.Pipe()
+        self.pipe.valves.OPENROUTER_API_KEY = "sk-or-v1-test"
+        self.pipe._lazy_populated = True
+        self.pipe._catalog = {
+            "a/image": {
+                "architecture": {"output_modalities": ["image"]},
+                "endpoints": ["/api/v1/images"],
+            },
+            "a/both": {
+                "architecture": {"output_modalities": ["image", "text"]},
+                "endpoints": ["/api/v1/chat/completions", "/api/v1/images"],
+            },
+            "a/stt": {"architecture": {"output_modalities": ["transcription"]}},
+        }
+        self.pipe._nonchat_kind = {"a/stt": "transcription"}
+        self.pipe._media_preflight = AsyncMock(return_value=None)
+        self.pipe._owui_upload_bytes = AsyncMock(return_value=("f1", "/api/v1/files/f1/content"))
+        self.posts = []
+
+    def _reply(self, body, status=200):
+        def post(url, *, json, **kwargs):
+            self.posts.append((url, json))
+            response = requests.Response()
+            response.status_code = status
+            response.raw = io.BytesIO(body if isinstance(body, bytes) else dumps(body))
+            return response
+
+        dumps = lambda value: json.dumps(value).encode()  # noqa: E731
+        return patch.object(self.pipe._session, "post", side_effect=post)
+
+    async def _ask(self, model, content, **kwargs):
+        body = {"model": model, "stream": True, "messages": [{"role": "user", "content": content}]}
+        body.update(kwargs.pop("body", {}))
+        return await self.pipe.pipe(
+            body, __user__=self.USER, __request__=object(), __metadata__=self.META, **kwargs
+        )
+
+    async def test_image_only_models_use_the_images_endpoint(self):
+        self.pipe.valves.SHOW_COST_INFO = True
+        self.pipe.valves.PROVIDER_ONLY = "acme"
+        self.pipe.valves.ZDR_ENFORCE = True
+        image = {"b64_json": base64.b64encode(b"<svg/>").decode(), "media_type": "image/svg+xml"}
+        content = [
+            {"type": "text", "text": "make it green"},
+            {"type": "image_url", "image_url": {"url": self.IMAGE}},
+        ]
+        with self._reply({"data": [image], "usage": {"cost": 0.01}}):
+            result = await self._ask("a/image", content, body={"aspect_ratio": "16:9"})
+        url, sent = self.posts[0]
+        self.assertTrue(url.endswith("/images"))
+        self.assertEqual(sent["prompt"], "make it green")
+        self.assertEqual(sent["input_references"][0]["image_url"]["url"], self.IMAGE)
+        self.assertEqual(sent["aspect_ratio"], "16:9")
+        self.assertEqual(sent["provider"], {"only": ["acme"], "zdr": True})
+        self.assertNotIn("messages", sent)
+        self.assertEqual(self.pipe._owui_upload_bytes.call_args.args[4], "image/svg+xml")
+        self.assertIn("![Generated image](/api/v1/files/f1/content)", result)
+        self.assertIn("0.01", result)
+
+    async def test_image_models_with_a_chat_endpoint_keep_the_chat_flow(self):
+        self.assertFalse(self.pipe._uses_images_endpoint(self.pipe._catalog["a/both"]))
+        self.assertFalse(self.pipe._uses_images_endpoint({}))
+        self.assertTrue(self.pipe._uses_images_endpoint(self.pipe._catalog["a/image"]))
+
+    async def test_images_are_not_billed_for_background_tasks(self):
+        with self._reply({}):
+            await self.pipe.pipe(
+                {"model": "a/image", "messages": [{"role": "user", "content": "title?"}]},
+                __user__=self.USER,
+                __metadata__={**self.META, "task": "title_generation"},
+            )
+        self.assertEqual(self.posts, [])
+
+    async def test_image_errors_are_redacted_and_never_retried(self):
+        with self._reply({"error": {"message": "bad sk-or-v1-secret"}}, 500):
+            result = await self._ask("a/image", "a cat")
+        self.assertIn("HTTP 500", result)
+        self.assertNotIn("sk-or-v1-secret", result)
+        with patch.object(
+            self.pipe._session, "post", side_effect=requests.exceptions.ReadTimeout
+        ) as post:
+            result = await self._ask("a/image", "a cat")
+        self.assertIn("outcome is unknown", result)
+        self.assertEqual(post.call_count, 1)
+
+    def test_video_inputs_follow_the_model_metadata(self):
+        both = {"supported_frame_images": ["first_frame", "last_frame"]}
+        build = self.pipe._video_inputs
+
+        def media(images=0, audio=0, video=0):
+            return {
+                "image": [self.IMAGE] * images,
+                "audio": [{"data": "QQ==", "format": "mp3"}] * audio,
+                "video": ["data:video/mp4;base64,QQ=="] * video,
+            }
+
+        frames = [f["frame_type"] for f in build(media(2), both)["frame_images"]]
+        self.assertEqual(frames, ["first_frame", "last_frame"])
+        self.assertEqual(build(media(1), {})["frame_images"][0]["frame_type"], "first_frame")
+        only_first = {"supported_frame_images": ["first_frame"]}
+        self.assertEqual(len(build(media(2), only_first)["input_references"]), 2)
+        self.assertIn("input_references", build(media(1), {"supported_frame_images": None}))
+        mixed = build(media(1, 1, 1), both)
+        self.assertNotIn("frame_images", mixed)
+        self.assertEqual(
+            [r["type"] for r in mixed["input_references"]], ["image_url", "video_url", "audio_url"]
+        )
+        self.assertEqual(
+            mixed["input_references"][2]["audio_url"]["url"], "data:audio/mpeg;base64,QQ=="
+        )
+        self.assertEqual(build(media(), both), {})
+
+    async def test_video_missing_required_input_explains_how_to_attach_it(self):
+        self.pipe._video_model_ids = frozenset({"a/video"})
+        self.pipe._catalog["a/video"] = {"architecture": {"output_modalities": ["video"]}}
+        error = {"error": {"message": 'model "a/video" requires audio input: include audio_url'}}
+        with patch.object(self.pipe, "_video_model_meta") as discovery, self._reply(error, 400):
+            result = await self._ask("a/video", "speak")
+        self.assertIn("'Audio Input'", result)
+        discovery.assert_not_called()
+
+    def test_media_links_leave_the_video_prompt(self):
+        cases = {
+            "Make it green https://a.test/v.mp4": ("Make it green", ["https://a.test/v.mp4"], []),
+            "https://a.test/V.MP4?sig=a.b%2F1. Go": (
+                ". Go",
+                ["https://a.test/V.MP4?sig=a.b%2F1"],
+                [],
+            ),
+            "say it (https://a.test/x/s.mp3)": ("say it ()", [], ["https://a.test/x/s.mp3"]),
+            "http://a.test/v.mp4": ("http://a.test/v.mp4", [], []),
+            "https://a.test/v.mp4.zip": ("https://a.test/v.mp4.zip", [], []),
+            "https://a.test/v.mp4/page": ("https://a.test/v.mp4/page", [], []),
+            "https://a.test/page.html": ("https://a.test/page.html", [], []),
+        }
+        for text, (prompt, video, audio) in cases.items():
+            with self.subTest(text=text):
+                media = {"image": [], "audio": [], "video": []}
+                self.assertEqual(self.pipe._take_media_links(text, media), prompt)
+                self.assertEqual((media["video"], media["audio"]), (video, audio))
+        built = self.pipe._video_inputs(
+            {"image": [], "video": [], "audio": ["https://a/s.mp3"]}, {}
+        )
+        self.assertEqual(
+            built["input_references"],
+            [{"type": "audio_url", "audio_url": {"url": "https://a/s.mp3"}}],
+        )
+
+    async def test_video_explains_rejected_files_and_reserved_credit(self):
+        self.pipe._video_model_ids = frozenset({"a/video"})
+        self.pipe._catalog["a/video"] = {"architecture": {"output_modalities": ["video"]}}
+        cases = [
+            (
+                400,
+                {"message": "Invalid reference URL: Only HTTPS URLs are allowed"},
+                "public https",
+            ),
+            (402, {"metadata": {"reason": "weight_exceeds_budget"}}, "reserves more"),
+            (402, {"metadata": {"reason": "in_flight_budget_exhausted"}}, "Wait for them"),
+            (402, {"message": "x"}, "Insufficient credits"),
+        ]
+        for status, error, expected in cases:
+            for model in ("a/video", "a/image"):
+                if status == 400 and model == "a/image":
+                    continue
+                with self.subTest(expected=expected, model=model):
+                    with self._reply({"error": error}, status):
+                        self.assertIn(expected, await self._ask(model, "a cat"))
+
+    async def test_video_sends_the_attached_image(self):
+        self.pipe._video_model_ids = frozenset({"a/video"})
+        self.pipe._catalog["a/video"] = {"architecture": {"output_modalities": ["video"]}}
+        content = [{"type": "image_url", "image_url": {"url": self.IMAGE}}]
+        with patch.object(self.pipe, "_video_model_meta", return_value={}), self._reply({}, 402):
+            await self._ask("a/video", content)
+        sent = self.posts[0][1]
+        self.assertEqual(sent["frame_images"][0]["image_url"]["url"], self.IMAGE)
+        self.assertNotIn("prompt", sent)
+
+    async def test_transcription_reads_inline_audio(self):
+        content = [
+            {"type": "text", "text": ""},
+            {"type": "input_audio", "input_audio": {"data": "QUJD", "format": "MP3"}},
+        ]
+        with self._reply({"text": " Ciao. ", "usage": {"cost": 0.0002}}):
+            result = await self._ask("a/stt", content)
+        url, sent = self.posts[0]
+        self.assertTrue(url.endswith("/audio/transcriptions"))
+        self.assertEqual(sent["input_audio"], {"data": "QUJD", "format": "mp3"})
+        self.assertTrue(result.startswith("Ciao."))
+
+    async def test_transcription_reads_only_files_owned_by_the_user(self):
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(suffix=".ogg") as handle:
+            handle.write(b"ABC")
+            handle.flush()
+
+            def record(owner):
+                meta = {"content_type": "audio/ogg; codecs=opus"}
+                return types.SimpleNamespace(user_id=owner, path=handle.name, meta=meta)
+
+            async def by_id(file_id):
+                return record({"mine": "u1"}.get(file_id, "someone-else"))
+
+            files = types.ModuleType("open_webui.models.files")
+            files.Files = types.SimpleNamespace(get_file_by_id=by_id)
+            storage = types.ModuleType("open_webui.storage.provider")
+            storage.Storage = types.SimpleNamespace(get_file=lambda path: path)
+            modules = {
+                "open_webui": types.ModuleType("open_webui"),
+                "open_webui.models": types.ModuleType("open_webui.models"),
+                "open_webui.models.files": files,
+                "open_webui.storage": types.ModuleType("open_webui.storage"),
+                "open_webui.storage.provider": storage,
+            }
+            with patch.dict(sys.modules, modules), self._reply({"text": "ok"}):
+                refused = await self._ask("a/stt", "", __files__=[{"id": "theirs"}])
+                self.assertIn("Attach an audio file", refused)
+                self.assertEqual(self.posts, [])
+                await self._ask("a/stt", "", __files__=[{"id": "mine"}, {"id": "theirs"}])
+        self.assertEqual(self.posts[0][1]["input_audio"], {"data": "QUJD", "format": "ogg"})
+
+
 class RepositoryContracts(unittest.TestCase):
     def test_manifest_version_and_minimum_match_source(self):
         root = Path(__file__).parent
@@ -695,7 +1246,7 @@ class RepositoryContracts(unittest.TestCase):
             "required_open_webui_version: " + manifest["required_open_webui_version"], source
         )
         self.assertEqual(manifest["required_open_webui_version"], "0.11.4")
-        self.assertIn("## [Unreleased]", (root / "CHANGELOG.md").read_text())
+        self.assertIn(f"## [{manifest['version']}] - ", (root / "CHANGELOG.md").read_text())
 
     def test_live_runner_import_never_contacts_the_network(self):
         code = (

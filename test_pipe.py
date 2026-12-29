@@ -1111,7 +1111,7 @@ mock_resp.json.return_value = mock_models
 mock_resp.raise_for_status = MagicMock()
 
 with patch.object(pipe._session, "get", return_value=mock_resp):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 
 _assert(len(models) == 3, "pipes: returns 3 models")
 _assert(models[0]["id"] == "openai/gpt-4o", "pipes: first model ID")
@@ -1143,7 +1143,7 @@ mock_resp_pricing.raise_for_status = MagicMock()
 
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=mock_resp_pricing):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(len(models) == 2, "pipes FREE_ONLY: 2 free models (suffix + pricing)")
 free_ids = {m["id"] for m in models}
 _assert("google/gemini-2.0-flash-exp:free" in free_ids, "pipes FREE_ONLY: :free suffix model kept")
@@ -1154,7 +1154,7 @@ _assert("openai/gpt-4o" not in free_ids, "pipes FREE_ONLY: paid model excluded")
 pipe.valves = Pipe.Valves(OPENROUTER_API_KEY="test-key", MODEL_PROVIDERS="openai")
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=mock_resp):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(len(models) == 1, "pipes provider filter: only openai")
 _assert(models[0]["id"] == "openai/gpt-4o", "pipes provider filter: correct model")
 
@@ -1164,7 +1164,7 @@ pipe.valves = Pipe.Valves(
 )
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=mock_resp):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(len(models) == 2, "pipes invert: excludes openai → 2 models")
 
 # 15d-2. Provider filter includes tilde (~) latest-alias models for their base provider
@@ -1184,7 +1184,7 @@ _mock_resp_tilde.raise_for_status = MagicMock()
 pipe.valves = Pipe.Valves(OPENROUTER_API_KEY="test-key", MODEL_PROVIDERS="openai")
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=_mock_resp_tilde):
-    _tilde_models = pipe.pipes()
+    _tilde_models = _run(pipe.pipes())
 _tilde_ids = {m["id"] for m in _tilde_models}
 _assert("openai/gpt-4o" in _tilde_ids, "pipes tilde: base openai model included")
 _assert("~openai/gpt-latest" in _tilde_ids, "pipes tilde: ~openai model included by openai filter")
@@ -1199,7 +1199,7 @@ _assert(
 pipe.valves = Pipe.Valves(OPENROUTER_API_KEY="test-key", MODEL_PROVIDERS="anthropic")
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=_mock_resp_tilde):
-    _tilde_models2 = pipe.pipes()
+    _tilde_models2 = _run(pipe.pipes())
 _tilde_ids2 = {m["id"] for m in _tilde_models2}
 _assert(
     "~anthropic/claude-haiku-latest" in _tilde_ids2,
@@ -1212,7 +1212,7 @@ pipe.valves = Pipe.Valves(
 )
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=_mock_resp_tilde):
-    _tilde_models3 = pipe.pipes()
+    _tilde_models3 = _run(pipe.pipes())
 _tilde_ids3 = {m["id"] for m in _tilde_models3}
 _assert(
     "~anthropic/claude-haiku-latest" not in _tilde_ids3,
@@ -1224,13 +1224,13 @@ _assert("openai/gpt-4o" in _tilde_ids3, "pipes tilde: openai kept by inverted an
 pipe.valves = Pipe.Valves(OPENROUTER_API_KEY="test-key", MODEL_PREFIX="🔥 ")
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=mock_resp):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(models[0]["name"].startswith("🔥 "), "pipes prefix: name prefixed")
 
 # 15f. No API key
 pipe.valves = Pipe.Valves(OPENROUTER_API_KEY="")
 with patch.object(pipe._session, "get", return_value=mock_resp):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(len(models) > 1, "pipes no admin key: public catalog available")
 _assert(models[0]["id"] != "error", "pipes no admin key: personal-key installs can select models")
 
@@ -1238,7 +1238,7 @@ _assert(models[0]["id"] != "error", "pipes no admin key: personal-key installs c
 pipe.valves = Pipe.Valves(OPENROUTER_API_KEY="k")
 pipe._models_cache = None
 with patch.object(pipe._session, "get", side_effect=req_lib.exceptions.Timeout("t")):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(models[0]["id"] == "error", "pipes timeout: error")
 _assert("timeout" in models[0]["name"].lower(), "pipes timeout: timeout in name")
 
@@ -1248,7 +1248,7 @@ mock_resp_err.status_code = 403
 mock_resp_err.json.return_value = {"error": {"message": "Forbidden"}}
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=mock_resp_err):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(models[0]["id"] == "error", "pipes auth check 403: error id")
 _assert("403" in models[0]["name"], "pipes auth check 403: status in name")
 
@@ -1263,7 +1263,7 @@ _mock_models_500.raise_for_status.side_effect = req_lib.exceptions.HTTPError(
 )
 
 with patch.object(pipe._session, "get", return_value=_mock_models_500):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(models[0]["id"] == "error", "pipes models HTTP 500: error id")
 _assert("500" in models[0]["name"], "pipes models HTTP 500: status in name")
 
@@ -1274,7 +1274,7 @@ mock_auth_401.json.return_value = {"error": {"message": "User not found."}}
 pipe.valves = Pipe.Valves(OPENROUTER_API_KEY="bad-key")
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=mock_auth_401):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(len(models) == 1, "pipes invalid key 401: 1 error entry")
 _assert(models[0]["id"] == "error", "pipes invalid key 401: error id")
 _assert("Invalid API key" in models[0]["name"], "pipes invalid key 401: message")
@@ -1291,7 +1291,7 @@ mock_auth_502.raise_for_status.side_effect = req_lib.exceptions.HTTPError(respon
 pipe.valves = Pipe.Valves(OPENROUTER_API_KEY="bad-key")
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=mock_auth_502):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(len(models) == 1, "pipes invalid key 502: 1 error entry")
 _assert(models[0]["id"] == "error", "pipes invalid key 502: error id")
 _assert(
@@ -1306,7 +1306,7 @@ pipe._models_cache = None
 with patch.object(
     pipe._session, "get", side_effect=req_lib.exceptions.ConnectionError("connection failed")
 ):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(models[0]["id"] == "error", "pipes connection error: error id")
 _assert("Unable to fetch" in models[0]["name"], "pipes connection error: sanitized message")
 
@@ -1319,7 +1319,7 @@ _mock_empty_data.json.return_value = {"data": []}
 _mock_empty_data.raise_for_status = MagicMock()
 
 with patch.object(pipe._session, "get", return_value=_mock_empty_data):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(models[0]["id"] == "error", "pipes empty data: error id")
 _assert("No models found" in models[0]["name"], "pipes empty data: correct message")
 
@@ -1337,7 +1337,7 @@ _mock_resp_paid.json.return_value = _mock_all_paid
 _mock_resp_paid.raise_for_status = MagicMock()
 
 with patch.object(pipe._session, "get", return_value=_mock_resp_paid):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(models[0]["id"] == "error", "pipes FREE_ONLY no free: error id")
 _assert("No free models" in models[0]["name"], "pipes FREE_ONLY no free: correct message")
 
@@ -1346,7 +1346,7 @@ pipe.valves = Pipe.Valves(OPENROUTER_API_KEY="test-key", MODEL_PROVIDERS="nonexi
 pipe._models_cache = None
 
 with patch.object(pipe._session, "get", return_value=mock_resp):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(models[0]["id"] == "error", "pipes provider no match: error id")
 _assert("No models match" in models[0]["name"], "pipes provider no match: correct message")
 
@@ -1357,7 +1357,7 @@ _close_auth_resp.json.return_value = {"error": {"message": "Unauthorized"}}
 pipe.valves = Pipe.Valves(OPENROUTER_API_KEY="bad-key")
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=_close_auth_resp):
-    pipe.pipes()
+    _run(pipe.pipes())
 _assert(
     _close_auth_resp.close.call_count == 1, "pipes response.close(): called after 401 auth error"
 )
@@ -1370,7 +1370,7 @@ _close_json_err_resp.json.side_effect = ValueError("No JSON object could be deco
 pipe.valves = Pipe.Valves(OPENROUTER_API_KEY="test-key")
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=_close_json_err_resp):
-    pipe.pipes()
+    _run(pipe.pipes())
 _assert(
     _close_json_err_resp.close.call_count == 1,
     "pipes response.close(): called after JSON decode error",
@@ -1384,7 +1384,7 @@ _close_ok_resp.json.return_value = {"data": [{"id": "openai/gpt-4o", "name": "GP
 pipe.valves = Pipe.Valves(OPENROUTER_API_KEY="test-key")
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=_close_ok_resp):
-    pipe.pipes()
+    _run(pipe.pipes())
 _assert(
     _close_ok_resp.close.call_count == 1, "pipes response.close(): called after successful listing"
 )
@@ -1512,15 +1512,15 @@ def _counting_get(*args, **kwargs):
 
 
 with patch.object(_pipe_cache._session, "get", side_effect=_counting_get):
-    _pipe_cache.pipes()  # first call → populates cache
-    _pipe_cache.pipes()  # second call → should use cache
+    _run(_pipe_cache.pipes())  # first call → populates cache
+    _run(_pipe_cache.pipes())  # second call → should use cache
 _assert(_call_count == 1, "cache hit: API called only once for two pipes() calls")
 
 # 19b. Changing a valve invalidates cache
 _pipe_cache.valves = Pipe.Valves(OPENROUTER_API_KEY="test-key", FREE_MODEL_FILTER="only")
 _call_count = 0
 with patch.object(_pipe_cache._session, "get", side_effect=_counting_get):
-    _pipe_cache.pipes()  # should miss cache (valve changed)
+    _run(_pipe_cache.pipes())  # should miss cache (valve changed)
 _assert(_call_count == 1, "cache miss: API called after valve change")
 
 # 19c. Expired TTL invalidates cache
@@ -1528,14 +1528,14 @@ _pipe_cache.valves = Pipe.Valves(OPENROUTER_API_KEY="test-key")
 _pipe_cache._models_cache = None
 _call_count = 0
 with patch.object(_pipe_cache._session, "get", side_effect=_counting_get):
-    _pipe_cache.pipes()
+    _run(_pipe_cache.pipes())
 _assert(_call_count == 1, "cache: first call hits API")
 
 # Simulate TTL expiration
 _pipe_cache._models_cache_ts -= _MODELS_CACHE_TTL + 1
 _call_count = 0
 with patch.object(_pipe_cache._session, "get", side_effect=_counting_get):
-    _pipe_cache.pipes()
+    _run(_pipe_cache.pipes())
 _assert(_call_count == 1, "cache expired: API called after TTL")
 
 # ── 19d. OUTPUT_MODALITIES query param ──────────────────────────────────────
@@ -1565,7 +1565,7 @@ _pipe_mod = Pipe()
 _pipe_mod.valves = Pipe.Valves(OPENROUTER_API_KEY="test-key")
 _pipe_mod._models_cache = None
 with patch.object(_pipe_mod._session, "get", side_effect=_capture_get):
-    _models = _pipe_mod.pipes()
+    _models = _run(_pipe_mod.pipes())
 _assert(
     _captured_kwargs.get("params") == {"output_modalities": "all"},
     "default OUTPUT_MODALITIES sends params={'output_modalities':'all'}",
@@ -1581,7 +1581,7 @@ _pipe_mod = Pipe()
 _pipe_mod.valves = Pipe.Valves(OPENROUTER_API_KEY="test-key", OUTPUT_MODALITIES="text,audio")
 _pipe_mod._models_cache = None
 with patch.object(_pipe_mod._session, "get", side_effect=_capture_get):
-    _pipe_mod.pipes()
+    _run(_pipe_mod.pipes())
 _assert(
     _captured_kwargs.get("params") == {"output_modalities": "text,audio"},
     "custom OUTPUT_MODALITIES forwarded as params value",
@@ -1592,7 +1592,7 @@ _pipe_mod = Pipe()
 _pipe_mod.valves = Pipe.Valves(OPENROUTER_API_KEY="test-key", OUTPUT_MODALITIES="   ")
 _pipe_mod._models_cache = None
 with patch.object(_pipe_mod._session, "get", side_effect=_capture_get):
-    _pipe_mod.pipes()
+    _run(_pipe_mod.pipes())
 _assert(
     _captured_kwargs.get("params") == {"output_modalities": "all"},
     "blank OUTPUT_MODALITIES falls back to 'all'",
@@ -1621,8 +1621,8 @@ def _counting_modalities_get(*args, **kwargs):
 
 
 with patch.object(_pipe_mod_cache._session, "get", side_effect=_counting_modalities_get):
-    _pipe_mod_cache.pipes()  # populates cache
-    _pipe_mod_cache.pipes()  # cache hit
+    _run(_pipe_mod_cache.pipes())  # populates cache
+    _run(_pipe_mod_cache.pipes())  # cache hit
 _assert(
     _modalities_call_count == 1,
     "OUTPUT_MODALITIES cache hit: 1 API call across 2 pipes() invocations",
@@ -1631,7 +1631,7 @@ _assert(
 _pipe_mod_cache.valves = Pipe.Valves(OPENROUTER_API_KEY="test-key", OUTPUT_MODALITIES="text")
 _modalities_call_count = 0
 with patch.object(_pipe_mod_cache._session, "get", side_effect=_counting_modalities_get):
-    _pipe_mod_cache.pipes()
+    _run(_pipe_mod_cache.pipes())
 _assert(
     _modalities_call_count == 1,
     "OUTPUT_MODALITIES change invalidates cache: API refetched",
@@ -1665,7 +1665,7 @@ _pipe_ff = Pipe()
 _pipe_ff.valves = Pipe.Valves(OPENROUTER_API_KEY="k", FREE_MODEL_FILTER="all")
 _pipe_ff._models_cache = None
 with patch.object(_pipe_ff._session, "get", return_value=_mock_pricing_resp):
-    _all_models = _pipe_ff.pipes()
+    _all_models = _run(_pipe_ff.pipes())
 _assert(len(_all_models) == 3, "FREE_MODEL_FILTER='all': all 3 models pass through")
 
 # 'exclude' hides free models
@@ -1673,7 +1673,7 @@ _pipe_ff = Pipe()
 _pipe_ff.valves = Pipe.Valves(OPENROUTER_API_KEY="k", FREE_MODEL_FILTER="exclude")
 _pipe_ff._models_cache = None
 with patch.object(_pipe_ff._session, "get", return_value=_mock_pricing_resp):
-    _paid = _pipe_ff.pipes()
+    _paid = _run(_pipe_ff.pipes())
 _paid_ids = {m["id"] for m in _paid}
 _assert("openai/gpt-4o" in _paid_ids, "FREE_MODEL_FILTER='exclude': paid model kept")
 _assert(":free" not in str(_paid_ids), "FREE_MODEL_FILTER='exclude': :free suffix excluded")
@@ -1704,7 +1704,7 @@ _pipe_tc = Pipe()
 _pipe_tc.valves = Pipe.Valves(OPENROUTER_API_KEY="k", TOOL_CALLING_FILTER="only")
 _pipe_tc._models_cache = None
 with patch.object(_pipe_tc._session, "get", return_value=_mock_tools_resp):
-    _tc_models = _pipe_tc.pipes()
+    _tc_models = _run(_pipe_tc.pipes())
 _tc_ids = {m["id"] for m in _tc_models}
 _assert("openai/gpt-4o" in _tc_ids, "TOOL_CALLING_FILTER='only': model with 'tools' kept")
 _assert(
@@ -1716,7 +1716,7 @@ _pipe_tc = Pipe()
 _pipe_tc.valves = Pipe.Valves(OPENROUTER_API_KEY="k", TOOL_CALLING_FILTER="exclude")
 _pipe_tc._models_cache = None
 with patch.object(_pipe_tc._session, "get", return_value=_mock_tools_resp):
-    _tc_excl = _pipe_tc.pipes()
+    _tc_excl = _run(_pipe_tc.pipes())
 _tc_excl_ids = {m["id"] for m in _tc_excl}
 _assert(
     _tc_excl_ids == {"openai/o1-mini"}, "TOOL_CALLING_FILTER='exclude': only non-tool model kept"
@@ -1743,7 +1743,7 @@ _pipe_var.valves = Pipe.Valves(
 )
 _pipe_var._models_cache = None
 with patch.object(_pipe_var._session, "get", return_value=_mock_var_resp):
-    _var_models = _pipe_var.pipes()
+    _var_models = _run(_pipe_var.pipes())
 _var_ids = {m["id"] for m in _var_models}
 _assert("openai/gpt-4o" in _var_ids, "MODEL_VARIANTS: base model preserved")
 _assert("openai/gpt-4o:nitro" in _var_ids, "MODEL_VARIANTS: :nitro variant added")
@@ -1764,7 +1764,7 @@ _pipe_var.valves = Pipe.Valves(
 )
 _pipe_var._models_cache = None
 with patch.object(_pipe_var._session, "get", return_value=_mock_var_resp):
-    _var_models = _pipe_var.pipes()
+    _var_models = _run(_pipe_var.pipes())
 _var_ids = {m["id"] for m in _var_models}
 _assert("missing/provider-model:nitro" not in _var_ids, "MODEL_VARIANTS: missing base skipped")
 _assert("openai/gpt-4o:nitro" in _var_ids, "MODEL_VARIANTS: valid variant still added")
@@ -1774,7 +1774,7 @@ _pipe_var = Pipe()
 _pipe_var.valves = Pipe.Valves(OPENROUTER_API_KEY="k", MODEL_VARIANTS="openai/gpt-4o:bogus")
 _pipe_var._models_cache = None
 with patch.object(_pipe_var._session, "get", return_value=_mock_var_resp):
-    _var_models = _pipe_var.pipes()
+    _var_models = _run(_pipe_var.pipes())
 _assert(
     not any(m["id"] == "openai/gpt-4o:bogus" for m in _var_models),
     "MODEL_VARIANTS: unrecognised tag silently dropped",
@@ -1785,7 +1785,7 @@ _pipe_var = Pipe()
 _pipe_var.valves = Pipe.Valves(OPENROUTER_API_KEY="k", MODEL_VARIANTS="")
 _pipe_var._models_cache = None
 with patch.object(_pipe_var._session, "get", return_value=_mock_var_resp):
-    _var_models = _pipe_var.pipes()
+    _var_models = _run(_pipe_var.pipes())
 _assert(len(_var_models) == 2, "MODEL_VARIANTS empty: no virtual entries added")
 
 # ── 19i. ZDR_MODELS_ONLY filter + _load_zdr_model_ids ───────────────────────
@@ -1830,7 +1830,7 @@ _pipe_zdr = Pipe()
 _pipe_zdr.valves = Pipe.Valves(OPENROUTER_API_KEY="k", ZDR_MODELS_ONLY=True)
 _pipe_zdr._models_cache = None
 with patch.object(_pipe_zdr._session, "get", side_effect=_zdr_router):
-    _zdr_models = _pipe_zdr.pipes()
+    _zdr_models = _run(_pipe_zdr.pipes())
 _zdr_ids = {m["id"] for m in _zdr_models}
 _assert(
     _zdr_ids == {"openai/gpt-4o", "anthropic/claude-opus-4.8"},
@@ -2027,7 +2027,7 @@ _mock_skip_resp.json.return_value = {
 _mock_skip_resp.raise_for_status = MagicMock()
 
 with patch.object(_pipe_skip._session, "get", return_value=_mock_skip_resp):
-    _skip_models = _pipe_skip.pipes()
+    _skip_models = _run(_pipe_skip.pipes())
 _assert(len(_skip_models) == 1, "pipes: skips models without id")
 _assert(_skip_models[0]["id"] == "openai/gpt-4o", "pipes: only valid model kept")
 
@@ -2050,7 +2050,7 @@ _mock_free_resp.json.return_value = {
 _mock_free_resp.raise_for_status = MagicMock()
 
 with patch.object(_pipe_free._session, "get", return_value=_mock_free_resp):
-    _free_models = _pipe_free.pipes()
+    _free_models = _run(_pipe_free.pipes())
 _assert(len(_free_models) == 1, "FREE_ONLY: only :free model kept")
 _assert(":free" in _free_models[0]["id"], "FREE_ONLY: model has :free suffix")
 
@@ -2088,7 +2088,7 @@ _mock_nosync.status_code = 200
 _mock_nosync.json.return_value = {"data": [{"id": "openai/gpt-4o", "name": "GPT-4o"}]}
 _mock_nosync.raise_for_status = MagicMock()
 with patch.object(_pipe_no_sync._session, "get", return_value=_mock_nosync):
-    _pipe_no_sync.pipes()
+    _run(_pipe_no_sync.pipes())
 _assert(len(_pipe_no_sync._icons_synced) == 0, "SYNC_PROVIDER_ICONS=False: no sync")
 
 # 25c. SYNC_PROVIDER_ICONS=True calls _sync_model_icons
@@ -2101,7 +2101,7 @@ _mock_withsync.json.return_value = {"data": [{"id": "openai/gpt-4o", "name": "GP
 _mock_withsync.raise_for_status = MagicMock()
 with patch.object(_pipe_with_sync._session, "get", return_value=_mock_withsync):
     with patch.object(_pipe_with_sync, "_sync_model_icons") as mock_sync:
-        _pipe_with_sync.pipes()
+        _run(_pipe_with_sync.pipes())
         _assert(mock_sync.called, "SYNC_PROVIDER_ICONS=True: _sync_model_icons called")
 
 # 25d. Valve default is True
@@ -2564,7 +2564,7 @@ _mock_models_resp_sc.status_code = 200
 _mock_models_resp_sc.json.return_value = {"data": [{"id": "openai/gpt-4o", "name": "GPT-4o"}]}
 
 with patch.object(_pipe_sync_clear._session, "get", return_value=_mock_models_resp_sc):
-    _pipe_sync_clear.pipes()
+    _run(_pipe_sync_clear.pipes())
 
 # Populate _icons_synced to simulate prior sync
 _pipe_sync_clear._icons_synced.add("openai/gpt-4o")
@@ -2575,7 +2575,7 @@ _assert(len(_pipe_sync_clear._icons_synced) == 1, "_icons_synced: populated befo
 # expired regardless of how small time.monotonic() is on a fresh CI runner.
 _pipe_sync_clear._models_cache_ts -= mod._MODELS_CACHE_TTL + 1
 with patch.object(_pipe_sync_clear._session, "get", return_value=_mock_models_resp_sc):
-    _pipe_sync_clear.pipes()
+    _run(_pipe_sync_clear.pipes())
 
 _assert(
     len(_pipe_sync_clear._icons_synced) == 0,
@@ -2684,7 +2684,7 @@ _mock_no_id.json.return_value = {
 }
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=_mock_no_id):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(len(models) == 1, "pipes: model missing 'id' is skipped")
 _assert(models[0]["id"] == "openai/gpt-4o", "pipes: model with valid id kept")
 
@@ -2699,7 +2699,7 @@ _mock_no_name.json.return_value = {
 }
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=_mock_no_name):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(len(models) == 1, "pipes: model missing 'name' returns 1 entry")
 _assert("openai/gpt-4o" in models[0]["name"], "pipes: model_id used as fallback name")
 
@@ -2719,7 +2719,7 @@ _mock_invalid_price.json.return_value = {
 pipe.valves = Pipe.Valves(OPENROUTER_API_KEY="test-key", FREE_MODEL_FILTER="only")
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=_mock_invalid_price):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(models[0]["id"] == "error", "pipes FREE_ONLY invalid pricing: model excluded → error entry")
 _assert(
     "No free models" in models[0]["name"], "pipes FREE_ONLY invalid pricing: correct error message"
@@ -2735,7 +2735,7 @@ _mock_5xx_no_json.raise_for_status.side_effect = req_lib.exceptions.HTTPError(
 pipe.valves = Pipe.Valves(OPENROUTER_API_KEY="test-key")
 pipe._models_cache = None
 with patch.object(pipe._session, "get", return_value=_mock_5xx_no_json):
-    models = pipe.pipes()
+    models = _run(pipe.pipes())
 _assert(models[0]["id"] == "error", "pipes models non-JSON HTTPError: error id")
 _assert("503" in models[0]["name"], "pipes models non-JSON HTTPError: status code in name")
 
@@ -3036,7 +3036,7 @@ _pipe_cat = Pipe()
 _pipe_cat.valves = Pipe.Valves(OPENROUTER_API_KEY="k", MODEL_CATEGORY="programming")
 _pipe_cat._models_cache = None
 with patch.object(_pipe_cat._session, "get", side_effect=_capture_cat):
-    _pipe_cat.pipes()
+    _run(_pipe_cat.pipes())
 _assert(
     _captured_params.get("params", {}).get("category") == "programming",
     "MODEL_CATEGORY: '?category=programming' forwarded to /models",
@@ -3047,7 +3047,7 @@ _pipe_cat = Pipe()
 _pipe_cat.valves = Pipe.Valves(OPENROUTER_API_KEY="k", MODEL_CATEGORY="")
 _pipe_cat._models_cache = None
 with patch.object(_pipe_cat._session, "get", side_effect=_capture_cat):
-    _pipe_cat.pipes()
+    _run(_pipe_cat.pipes())
 _assert(
     "category" not in _captured_params.get("params", {}),
     "empty MODEL_CATEGORY: no category param sent",
@@ -3072,7 +3072,7 @@ _pipe_dep = Pipe()
 _pipe_dep.valves = Pipe.Valves(OPENROUTER_API_KEY="k")
 _pipe_dep._models_cache = None
 with patch.object(_pipe_dep._session, "get", return_value=_mock_deprec_resp):
-    _dep_models = _pipe_dep.pipes()
+    _dep_models = _run(_pipe_dep.pipes())
 _dep_by_id = {m["id"]: m["name"] for m in _dep_models}
 _assert("openai/gpt-3.5-turbo" in _dep_by_id, "deprecated model still listed by default")
 _assert("⚠" in _dep_by_id["openai/gpt-3.5-turbo"], "deprecated model tagged with ⚠ marker")
@@ -3084,7 +3084,7 @@ _pipe_dep = Pipe()
 _pipe_dep.valves = Pipe.Valves(OPENROUTER_API_KEY="k", HIDE_DEPRECATED_MODELS=True)
 _pipe_dep._models_cache = None
 with patch.object(_pipe_dep._session, "get", return_value=_mock_deprec_resp):
-    _dep_models = _pipe_dep.pipes()
+    _dep_models = _run(_pipe_dep.pipes())
 _dep_ids = {m["id"] for m in _dep_models}
 _assert(_dep_ids == {"openai/gpt-4o"}, "HIDE_DEPRECATED_MODELS=True: deprecated rows removed")
 
@@ -3807,7 +3807,7 @@ _mock_free.status_code = 200
 _mock_free.json.return_value = _free_models
 _mock_free.raise_for_status = MagicMock()
 with patch.object(_pipe35f._session, "get", return_value=_mock_free):
-    _free_result = _pipe35f.pipes()
+    _free_result = _run(_pipe35f.pipes())
 _free_ids = [m["id"] for m in _free_result]
 _assert("openai/gpt-4o" not in _free_ids, "35m FREE_MODEL_FILTER=only: paid model excluded")
 _assert(
@@ -4586,12 +4586,12 @@ mod.time.sleep = _track_sleep
 try:
 
     async def _drive():
-        return await _pb._call_request_async(False, {}, {"model": "x"}, _pb.valves)
+        return await _pb._io(_pb._non_stream_fetch, {}, {"model": "x"}, _pb.valves)
 
     _r = _run(_drive())
 finally:
     mod.time.sleep = _orig_sleep
-_assert(_r.status_code == 200, "async retry returns success")
+_assert(_r["choices"][0]["message"]["content"] == "ok", "async retry returns success")
 _assert(
     _sleep_threads and all(t != _main_thread for t in _sleep_threads),
     "retry sleep ran off the main/event-loop thread",
@@ -5306,7 +5306,7 @@ class _ModelsSess:
 _p_vg8._session = _ModelsSess()
 _p_vg8.valves.OPENROUTER_API_KEY = "sk-or-v1-" + "a" * 50
 _p_vg8.valves.SYNC_PROVIDER_ICONS = False
-_models = _p_vg8.pipes()
+_models = _run(_p_vg8.pipes())
 _video_ids = _p_vg8._video_model_ids
 _assert("google/veo-3.1-fast" in _video_ids, "pipes() tracks video models from output_modalities")
 _assert(
@@ -5463,7 +5463,7 @@ class _AudioModelsSess:
 _p_au1._session = _AudioModelsSess()
 _p_au1.valves.OPENROUTER_API_KEY = "sk-or-v1-" + "a" * 50
 _p_au1.valves.SYNC_PROVIDER_ICONS = False
-_p_au1.pipes()
+_run(_p_au1.pipes())
 _assert("google/lyria-3-clip-preview" in _p_au1._audio_model_ids, "pipes() tracks lyria as audio")
 _assert("openai/gpt-audio" in _p_au1._audio_model_ids, "pipes() tracks gpt-audio as audio")
 _assert(
@@ -5653,7 +5653,7 @@ class _TTSModelsSess:
 _p_tts1._session = _TTSModelsSess()
 _p_tts1.valves.OPENROUTER_API_KEY = "sk-or-v1-" + "a" * 50
 _p_tts1.valves.SYNC_PROVIDER_ICONS = False
-_p_tts1.pipes()
+_run(_p_tts1.pipes())
 _assert("hexgrad/kokoro-82m" in _p_tts1._speech_model_ids, "pipes() tracks kokoro as speech/TTS")
 _assert("deepgram/aura-2" in _p_tts1._speech_model_ids, "pipes() tracks aura-2 as speech/TTS")
 _assert(
@@ -5669,7 +5669,7 @@ _assert(
 )
 # All five modality kinds still land in the catalog (import is complete).
 _assert(
-    len([m for m in _p_tts1.pipes() if m.get("id") != "error"]) == 5,
+    len([m for m in _run(_p_tts1.pipes()) if m.get("id") != "error"]) == 5,
     "all speech/audio/transcription/text models imported into catalog",
 )
 # pipes() harvests provider-specific voice lists from `supported_voices`.
@@ -5943,7 +5943,7 @@ class _TCSess:
 _p_tc._session = _TCSess()
 _p_tc.valves.OPENROUTER_API_KEY = "sk-or-v1-" + "a" * 50
 _p_tc.valves.SYNC_PROVIDER_ICONS = False
-_p_tc.pipes()
+_run(_p_tc.pipes())
 _assert("openai/gpt-4o" in _p_tc._tool_capable_ids, "pipes() tracks tool-capable model")
 _assert("deepgram/aura-2" not in _p_tc._tool_capable_ids, "pipes() excludes non-tool model")
 _assert(
@@ -6221,7 +6221,7 @@ class _CapSess:
 _p_cap._session = _CapSess()
 _p_cap.valves.OPENROUTER_API_KEY = "sk-or-v1-" + "a" * 50
 _p_cap.valves.SYNC_PROVIDER_ICONS = False
-_p_cap.pipes()
+_run(_p_cap.pipes())
 _assert("openai/gpt-4o" in _p_cap._structured_output_ids, "pipes() tracks structured-output model")
 _assert(
     "plain/text-model" not in _p_cap._structured_output_ids, "pipes() excludes non-structured model"
@@ -6454,14 +6454,41 @@ _two = _sp(
     "This is the first reasonably long sentence that clears fifty characters. "
     "And here is the second reasonably long sentence also over fifty characters."
 )
-_assert(len(_two) == 2, "split(punctuation): two full sentences → two chunks")
-# merge pass: a tiny leading fragment merges into the following sentence.
+_assert(len(_two) == 1, "split(punctuation): short sentences share one paid request")
+_sentence = "This sentence is repeated to build a longer narration. "
+_grouped = _sp(_sentence * 60)  # 3300 chars
+_assert(
+    len(_grouped) == 3 and all(len(c) <= 1500 and c.endswith(".") for c in _grouped),
+    "split(punctuation): grouped up to 1500 chars, cut between sentences",
+)
+_assert(
+    " ".join(_grouped) == (_sentence * 60).strip(), "split(punctuation): no text lost or repeated"
+)
+_oversize = _sp("Intro. " + "word " * 1000 + "end. Outro.")
+_assert(
+    all(len(c) <= 3900 for c in _oversize)
+    and " ".join(_oversize).split() == ("Intro. " + "word " * 1000 + "end. Outro.").split(),
+    "split(punctuation): a sentence above the cap is hard-wrapped, nothing lost",
+)
+# A tiny leading fragment stays with the following sentence.
 _merged = _sp("Hi. This is a much longer following sentence that stands on its own fine.")
 _assert(len(_merged) == 1 and _merged[0].startswith("Hi."), "split: tiny fragment merges with next")
 _para = _sp("Alpha para one.\n\nBeta para two.", 3900, "paragraphs")
-_assert(_para == ["Alpha para one.", "Beta para two."], "split(paragraphs): split on blank lines")
+_assert(
+    _para == ["Alpha para one.\n\nBeta para two."],
+    "split(paragraphs): short paragraphs share one request and keep their break",
+)
+_para_long = _sp("Alpha. " * 200 + "\n\n" + "Beta. " * 200, 3900, "paragraphs")
+_assert(
+    len(_para_long) == 2 and _para_long[1].startswith("Beta."),
+    "split(paragraphs): long paragraphs split on blank lines",
+)
 _none = _sp("a. b. c. d.", 3900, "none")
 _assert(_none == ["a. b. c. d."], "split(none): whole text as one chunk when under cap")
+_assert(
+    all(c.strip() for c in _sp("word " * 19 + "\n\n\n " + "x" * 98, 100, "none")),
+    "split(none): blank lines never become an empty paid request",
+)
 # hard-wrap: text longer than the cap is broken into <= cap pieces on whitespace.
 _long = " ".join(["word"] * 2000)  # ~10000 chars
 _wrapped = _sp(_long, 100, "none")
@@ -6573,7 +6600,7 @@ _assert(
 )
 _sent_md = (_posts_md[0][2].get("json") or {}).get("input")
 _assert(
-    _sent_md == "Title bold and code done", "run: markdown/emoji cleaned out of the spoken input"
+    _sent_md == "Title\nbold and code done", "run: markdown/emoji cleaned out of the spoken input"
 )
 
 # Per-message [voice=...] directive overrides the valve and is not spoken.
@@ -6648,7 +6675,10 @@ _out_multi = asyncio.run(
     _p_multi._run_speech_generation(
         {
             "messages": [
-                {"role": "user", "content": "First paragraph here.\n\nSecond paragraph here."}
+                {
+                    "role": "user",
+                    "content": "First paragraph. " * 60 + "\n\n" + "Second paragraph. " * 60,
+                }
             ]
         },
         "hexgrad/kokoro-82m",
@@ -7555,7 +7585,7 @@ class _Resp1:
 _responses = [_Resp1()]
 
 
-async def _first_then_timeout(self, stream, headers, payload, valves):
+def _first_then_timeout(self, headers, payload, stream, valves):
     if _responses:
         return _responses.pop(0)
     import requests as _rq
@@ -7563,7 +7593,7 @@ async def _first_then_timeout(self, stream, headers, payload, valves):
     raise _rq.exceptions.Timeout("final call timed out")
 
 
-_p_cap._call_request_async = _first_then_timeout.__get__(_p_cap, Pipe)  # type: ignore
+_p_cap._retryable_request = _first_then_timeout.__get__(_p_cap, Pipe)  # type: ignore
 
 
 async def _fake_exec_cap(self, calls, tools, emitter):
@@ -7743,7 +7773,7 @@ def _raise_pipes(self):
     raise RuntimeError("network down at startup")
 
 
-_p_le.pipes = _raise_pipes.__get__(_p_le, Pipe)  # type: ignore
+_p_le._list_models = _raise_pipes.__get__(_p_le, Pipe)  # type: ignore
 
 
 # Stub the stream path so pipe() reaches the lazy block then returns
@@ -8282,7 +8312,7 @@ _p_zdr._session = _ZdrSess()
 _p_zdr.valves.OPENROUTER_API_KEY = "sk-or-v1-" + "y" * 50
 _p_zdr.valves.ZDR_MODELS_ONLY = True
 _p_zdr.valves.SYNC_PROVIDER_ICONS = False
-_models_zdr = _p_zdr.pipes()
+_models_zdr = _run(_p_zdr.pipes())
 _assert(
     "google/veo-3.1-fast" in _p_zdr._video_model_ids,
     "hidden video retains metadata; request privacy is enforced before submit",
@@ -8394,7 +8424,7 @@ class _SessSwap:
 _p_swap._session = _SessSwap()
 _p_swap.valves.OPENROUTER_API_KEY = "sk-or-v1-" + "a" * 50
 _p_swap.valves.SYNC_PROVIDER_ICONS = False
-_p_swap.pipes()
+_run(_p_swap.pipes())
 _assert(
     isinstance(_p_swap._video_model_ids, frozenset), "_video_model_ids is a frozenset (immutable)"
 )
@@ -8405,7 +8435,7 @@ _assert("openai/gpt-audio" in _p_swap._audio_model_ids, "audio set populated cor
 _assert("google/veo-3.1-fast" in _p_swap._video_model_ids, "video set populated correctly")
 _assert(_p_swap._lazy_populated, "_lazy_populated flag flipped on after first pipes()")
 # Second pipes() refresh atomically swaps to new frozenset
-_p_swap.pipes.__func__(_p_swap)  # type: ignore
+_run(_p_swap.pipes())
 _assert(
     isinstance(_p_swap._video_model_ids, frozenset)
     and "google/veo-3.1-fast" in _p_swap._video_model_ids,
@@ -8514,11 +8544,11 @@ class _RespFirst:
 _responses_tl = [_RespFirst(), _RespFinal()]
 
 
-async def _fake_call_tl(self, stream, headers, payload, valves):
+def _fake_call_tl(self, headers, payload, stream, valves):
     return _responses_tl.pop(0)
 
 
-_p_tl._call_request_async = _fake_call_tl.__get__(_p_tl, Pipe)  # type: ignore
+_p_tl._retryable_request = _fake_call_tl.__get__(_p_tl, Pipe)  # type: ignore
 
 
 async def _fake_exec(self, calls, tools, emitter):
@@ -8802,14 +8832,14 @@ _isync_pipe._models_cache_key = _isync_pipe._build_cache_key()
 _isync_pipe._icons_synced = {"a/1", "a/2", "orphan/x", "orphan/y"}
 _isync_calls = {"n": 0}
 _isync_pipe._sync_model_icons = lambda models: _isync_calls.__setitem__("n", _isync_calls["n"] + 1)
-_isync_pipe.pipes()
+_run(_isync_pipe.pipes())
 _assert(
     _isync_calls["n"] == 1, "re-syncs when a catalog model is unsynced despite orphan inflation"
 )
 # When every catalog model is synced, no re-sync even if orphans linger.
 _isync_pipe._icons_synced = {"a/1", "a/2", "a/3", "orphan/x"}
 _isync_calls["n"] = 0
-_isync_pipe.pipes()
+_run(_isync_pipe.pipes())
 _assert(_isync_calls["n"] == 0, "no re-sync once all catalog models are confirmed")
 
 # ══════════════════════════════════════════════════════════════════════════════
