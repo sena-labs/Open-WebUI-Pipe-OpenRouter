@@ -7,9 +7,9 @@ critical-only fixes on the previous one.
 
 | Version | Status              | Security fixes |
 | ------- | ------------------- | -------------- |
-| 1.12.x  | :white_check_mark:  | active         |
-| 1.11.x  | :white_check_mark:  | critical only  |
-| < 1.11  | :x:                 | end-of-life    |
+| 1.14.x  | :white_check_mark:  | active         |
+| 1.13.x  | :white_check_mark:  | critical only  |
+| < 1.13  | :x:                 | end-of-life    |
 
 ## Reporting a Vulnerability
 
