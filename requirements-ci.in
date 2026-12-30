@@ -5,6 +5,6 @@ pydantic==2.14.4
 # Optional runtime dependency, bundled by OWUI; exercise encryption in CI.
 cryptography==51.0.1
 # Static gates use the same hashed snapshot as the unit matrix.
-ruff==0.17.6
-mypy==2.4.1
+ruff==0.17.8
+mypy==2.5.0
 types-requests==2.33.0.20261030
